@@ -1,30 +1,137 @@
-"""Algorithms for the cospectrality of integer matrices. Version 0.0.2.
+"""Algorithms for the cospectrality of integer matrices. Version 0.0.3.
 
-The function ```search_orthogonal_matrices'' requires an integer matrix and a number field as input, and returns all orthogonal matrices with entries in the number field such that the conjugation action lands in the ring of integers. 
+Main method
+-----------
+The function ```search_orthogonal_matrices'' can search all orthogonal matrices with entries in a given totally real number field such that the conjugation action on a given integer matrix lands in the ring of integers of the number field.
 
-If you use this module, then it is highly recommended to also mention the version number to enable reproducibility of your results. The algorithm was developed in the paper ``Finding all cospectral mates over a number field'' by Alexander Van Werde. Bug reports or other questions are welcome; see alexandervanwerde.be for contact information. 
+Reference
+---------
+The algorithm was developed in the paper ``Finding all cospectral mates over a number field'' by Alexander Van Werde. 
+
+It you refer to this module, then it is recommended to mention the version number to enable reproducibility of your results. 
+ 
+
+SageMath dependency
+------------
+The code is built on top of SageMath (https://www.sagemath.org/), which is free open source software licensed under the GPL license.  
+SageMath has to be installed separately to use the package.  
+
+Please be warned that the code has thus far only been tested with SageMath 10.9. 
+Tests to check if the module is working correctly can be found at https://github.com/Alexander-Van-Werde/cospectral. 
+
+Example
+------ 
+>>> import cospectral
+>>> from sage.all import * 
+>>> A =  Matrix(ZZ, [[0, 0, 0, 0],
+                     [0, 0, 1, 1],
+                     [0, 1, 1, 0], 
+                     [0, 1, 0, 1]]) 
+>>> y = PolynomialRing(QQ, 'y').gen()
+>>> QQ_asnf = NumberField(y, names='a')
+>>> rational_conjugacies = cospectral.search_orthogonal_matrices(A, QQ_asnf, max_prime_size=float("inf")) 
+>>> rational_cospectral_mates = [Orth.transpose() * A * Orth for Orth in rational_conjugacies]
+>>> print(f"Integer matrices rationally cospectral to the given matrix: {rational_cospectral_mates}")
+Integer matrices rationally cospectral to the given matrix: 
+[0 1 1 0]
+[1 1 0 0]
+[1 0 1 0]
+[0 0 0 0] 
+
+[0 0 0 0]
+[0 0 1 1]
+[0 1 1 0]
+[0 1 0 1]
+>>> # Note that these matrices correspond to isomorphic graphs. It turns out that the graph is cospectral to itself over the rational numbers through a non-trivial orthogonal matrix, but no non-isomorphic cospectral mate was found. Let's try a bigger field. 
+>>> Qsqrt2 = NumberField(y**2-2, names='a')
+>>> Qsqrt2_conjugacies = cospectral.search_orthogonal_matrices(A, Qsqrt2, max_prime_size=float("inf")) 
+>>> Qsqrt2_cospectral_mates = [Orth.transpose() * A * Orth for Orth in Qsqrt2_conjugacies]
+>>> print(f"Number of Z[sqrt(2)] matrices cospectral over Q(sqrt(2)): {len(Qsqrt2_cospectral_mates)}")
+Number of Z[sqrt(2)] matrices cospectral over Q(sqrt(2)): 6
+>>> # We find some additional mates, but these may not all have entries in the rational integers ZZ.  
+>>> Qsqrt2_cospectral_mates_integer_entries = [M for M in Qsqrt2_cospectral_mates if all(e.is_rational() and e.is_integral() for e in M.list())]
+>>> print(f"Number of ZZ matrices cospectral over Q(sqrt(2)): {len(Qsqrt2_cospectral_mates_integer_entries)}")
+Number of ZZ matrices cospectral over Q(sqrt(2)): 4
+>>> for mate in Qsqrt2_cospectral_mates_integer_entries:
+...     print(mate, "\n")
+[0 0 1 0]
+[0 0 1 0]
+[1 1 1 0]
+[0 0 0 1] 
+
+[0 1 1 0]
+[1 1 0 0]
+[1 0 1 0]
+[0 0 0 0] 
+
+[ 1  0  1 -1]
+[ 0  1  0  0]
+[ 1  0  0  0]
+[-1  0  0  0] 
+
+[0 0 0 0]
+[0 0 1 1]
+[0 1 1 0]
+[0 1 0 1] 
+>>> # The first matrix in this printout yields a non-isomorphic cospectral mate!   
+
+Contact
+-----
+Bug reports or other questions are welcome. Contact information can be found at https://alexandervanwerde.be/  
+
+License
+------
+This code is subject to the terms of the Mozilla Public License, v. 2.0. 
+If a copy of the MPL was not distributed with this file, you can obtain one at https://mozilla.org/MPL/2.0/
 """ 
 
-import numpy as np
-import math
+import copy as pycopy
 import textwrap
 import time
-import copy as pycopy
 from collections import namedtuple
 from contextlib import contextmanager
 from itertools import product as itertools_product
 
-from sage.rings.factorint import factor_trial_division
+from sage.arith.misc import factor
+from sage.libs.pari import pari
+from sage.matrix.constructor import Matrix, matrix
+from sage.matrix.special import (block_diagonal_matrix, block_matrix,
+                                 column_matrix, identity_matrix)
+from sage.misc.cachefunc import cached_method
+from sage.misc.misc_c import prod
+from sage.modules.free_module_element import vector
 from sage.modules.free_quadratic_module_integer_symmetric import IntegralLattice
 from sage.parallel.decorate import parallel
-from sage.all import *
+from sage.rings.factorint import factor_trial_division
+from sage.rings.finite_rings.finite_field_constructor import GF
+from sage.rings.finite_rings.integer_mod_ring import Zmod
+from sage.rings.integer_ring import ZZ
+from sage.rings.polynomial.polynomial_ring_constructor import PolynomialRing
+from sage.rings.rational_field import QQ
+from sage.rings.real_mpfr import RR
+from sage.schemes.projective.projective_space import ProjectiveSpace
 
+__all__ = ["search_orthogonal_matrices"]
+__version__ = "0.0.3"
+
+## --------------------------------------------------------------------
+## Arbitrary constants
+## --------------------------------------------------------------------
+
+# Consecutive tasks after which _dispatch switches from sequential warmup of the cache to parallel: 
+_WARMUP_PATIENCE = 5
+
+# Used in _level1_vectors_for_prime_ideal to decide when to build a subscheme rather than enumerating representatives:
+_PROJECTIVE_ENUMERATION_THRESHOLD = 100000
+
+# Slack factor (slightly above 1) applied in the Step-3 lifting search (_get_max_delta_ball, _filter_candidates) as an additional safety factor for rounding errors:
+_TOLERANCE_FACTOR = 1.01
 
 ## --------------------------------------------------------------------
 ## Presentation helpers
 ## --------------------------------------------------------------------
 
-def _cospectral_banner(description="", version="0.0.2", box_width=50):
+def _cospectral_banner(description="", version=__version__, box_width=50):
     art = [
         "┌─╴┌─┐┌─┐┌─┐┌─╴┌─╴╶┬╴┌─┐┌─┐╷  ",
         "│  │ │└─┐├─┘├╴ │   │ ├┬┘├─┤│  ",
@@ -40,7 +147,6 @@ def _cospectral_banner(description="", version="0.0.2", box_width=50):
         print("│ " + text_line.ljust(box_width - 2) + " │")
     print("└" + "─" * box_width + "┘")
 
-
 @contextmanager
 def _time_block(message):
     print(f"{message}.", end="", flush=True)
@@ -48,106 +154,25 @@ def _time_block(message):
     yield
     print(f" ({time.perf_counter() - start:.4f} seconds)")
 
-
-def sample_uniform_symmetric_matrix(dimension, min=-100, max=100):
-    "Samples a random symmetric integer matrix with entries uniform in [-min,max], independent up to symmetry."
-    A = np.random.randint(low=min, high=max + 1, size=(dimension, dimension))
-    upper = np.triu(A, 1)
-    return Matrix(ZZ, upper + np.diag(np.diag(A)) + upper.T)
-
-
 ## --------------------------------------------------------------------
 ## Coercion helpers
 ## --------------------------------------------------------------------
 
-
-class NotDivisible(Exception):
+class _NotDivisible(Exception):
     "Raised when a modular division has no solution modulo the given ideal."
-
-
-def _modulus_ideal(target_ring, number_field):
-    "Return the defining ideal I (as a fractional ideal of number_field) for the target ring O_K/I."
-    try:
-        return number_field.ideal(target_ring.defining_ideal())
-    except Exception:
-        return number_field.ideal(getattr(target_ring, "ideal")())
-
-
-def _reduce_into(value, target_ring, number_field):
-    """
-    Reduce a scalar into the quotient ring O_K/I, working around coercion constraints.
-    A nontrivial denominator is allowed as long as it is coprime to the modulus I.
-    """
-    OK = number_field.maximal_order()
-
-    if getattr(value, 'parent', lambda: None)() == target_ring:
-        return value
-    try:
-        return target_ring(value)
-    except Exception:
-        pass
-
-    # Lift through the number field.
-    value_K = None
-    for attempt in (
-        lambda: number_field(value.lift()) if hasattr(value, 'lift') else None,
-        lambda: number_field(value.as_rational()) if hasattr(value, 'as_rational') else None,
-        lambda: number_field(value),
-    ):
-        try:
-            v = attempt()
-        except (TypeError, ValueError, ZeroDivisionError):
-            continue
-        if v is not None:
-            value_K = v
-            break
-    if value_K is None:
-        raise RuntimeError(f"Cannot reduce {value!r} into {target_ring}")
-
-    # Cast from the number field, clearing an invertible denominator if present.
-    try:
-        modulus = _modulus_ideal(target_ring, number_field)
-        den_ideal = number_field.ideal(value_K).denominator()
-        if den_ideal + modulus != number_field.ideal(1):
-            raise ValueError(f"{value_K} is not integral at the modulus {modulus}.")
-        return target_ring(OK(den_ideal.element_1_mod(modulus) * value_K))
-    except Exception:
-        raise RuntimeError(f"Conversion failed for '{value_K}'.")
-
 
 def _to_OK(x, number_field):
     "Coerce x into the maximal order O_K, lifting from a residue ring if necessary."
     OK = number_field.maximal_order()
     return OK(x.lift()) if hasattr(x, 'lift') else OK(number_field(x))
 
-
-def _cast_poly(poly, ring, number_field):
-    "Reduce every coefficient of poly into `ring` and return the corresponding polynomial."
-    coeffs = [_reduce_into(c, ring, number_field) for c in poly.list()]
-    return PolynomialRing(ring, name=poly.variable_name())(coeffs)
-
-
-def _OK_to_K_safe(x, number_field):
-    "Robustly coerce an O_K element into K, working around occasional coercion failures."
-    OK = number_field.maximal_order()
-    try:
-        if x == 0:
-            return number_field(0)
-    except Exception:
-        pass
-    try:
-        return number_field(x)
-    except Exception:
-        pass
-    coords = OK.coordinates(OK(x))
-    return sum((number_field(ZZ(c)) * number_field(b) for c, b in zip(coords, OK.basis()) if c != 0),
-               number_field(0))
-
+def _cast_poly(poly, ring):
+    "Reduce every coefficient of poly into `ring` and return the polynomial."
+    return PolynomialRing(ring, name=poly.variable_name())([ring(c) for c in poly.list()])
 
 def _fraction_to_OK_mod_ideal(value, ideal, number_field):
     """
-    Given value in K whose denominator is invertible modulo `ideal`, return an O_K
-    representative of its residue class. (Intended to be used as a fallback for modular division.)
+    Given value in K whose denominator is invertible modulo `ideal`, return an O_K representative of its residue class. (Intended to be used as a slow fallback.)
     """
     OK = number_field.maximal_order()
     value_K = number_field(value)
@@ -157,75 +182,53 @@ def _fraction_to_OK_mod_ideal(value, ideal, number_field):
         pass
     den_ideal = number_field.ideal(value_K).denominator()
     if den_ideal + ideal != number_field.ideal(1):
-        raise NotDivisible(f"{value_K} not integral at {ideal}")
+        raise _NotDivisible(f"{value_K} not integral at {ideal}")
     return OK(den_ideal.element_1_mod(ideal) * value_K)
-
 
 def _finite_field_prime_coords(x, Fp):
     "Coordinates of a residue-field element x over its prime subfield GF(p)."
     for attr in ("vector", "_vector_"):
         try:
             return vector(Fp, list(getattr(x, attr)()))
-        except Exception:
+        except (AttributeError, TypeError):
             pass
     return vector(Fp, [Fp(x)])
-
 
 ## --------------------------------------------------------------------
 ## Step 1 --- prime and prime-ideal divisors of the discriminant
 ## --------------------------------------------------------------------
 
-def _charpoly_modulo(M, modulus):
-    "Characteristic polynomial over the residue ring Z/mZ."
-    n = M.nrows()
-    return MatrixSpace(IntegerModRing(modulus), n, n).matrix(M).charpoly()
-
-
-def _get_relevant_primes(M, ramified_primes, max_prime_size=100000):
+def _get_relevant_primes(M, ramified_primes, max_prime_size):
     """
     Return a dictionary keyed by the prime divisors p of the discriminant that either ramify in K or whose square divides the discriminant. Each value records the characteristic polynomial mod p (charpoly), whether p^2 divides the discriminant (is_squared), and whether p ramifies (is_ramified).
     """
     ramified_primes = set(ramified_primes)
-
+    charpoly = M.charpoly()
+    Delta = charpoly.discriminant()
+    if Delta == 0:
+        raise ValueError("The characteristic polynomial has repeated roots. The algorithm requires distinct eigenvalues and may not terminate.")
     if max_prime_size == float("inf"):
-        # Exact fallback: factor the true discriminant.
-        charpoly = M.charpoly()
-        Delta = charpoly.discriminant()
-        if Delta == 0:
-            raise Exception("Matrix has repeated eigenvalues. The algorithm may not terminate.")
-        candidate_primes = sorted(ramified_primes.union(p for p, _ in factor(Delta)))
+        valuations = dict(factor(Delta))
     else:
-        candidate_primes = sorted(ramified_primes.union(prime_range(max_prime_size)))
-
+        valuations = {p: e for p, e in factor_trial_division(Delta, int(max_prime_size)) if p <= max_prime_size}
+    # A ramified prime may exceed the trial-division bound, so test divisibility directly.
+    for p in ramified_primes:
+        if p not in valuations and Delta % p == 0:
+            valuations[p] = Delta.valuation(p)
     relevant = {}
-    saw_squarefree = False 
-
-    for p in candidate_primes:
-        cp_p = M.change_ring(GF(p)).charpoly()
-        if cp_p.is_squarefree():
-            saw_squarefree = True
-            continue
-        # Decide whether p^2 divides discriminant using only a mod-p^2 charpoly.
-        is_squared = _charpoly_modulo(M, p ** 2).discriminant() == 0
-        is_ramified = p in ramified_primes
-        if is_squared or is_ramified:
+    for p in sorted(valuations):
+        is_squared = valuations[p] >= 2
+        if is_squared or p in ramified_primes:
             relevant[p] = {
-                "charpoly": cp_p,
+                "charpoly": charpoly.change_ring(GF(p)),   # = (M mod p).charpoly(), already known
                 "is_squared": bool(is_squared),
-                "is_ramified": is_ramified,
+                "is_ramified": p in ramified_primes,
             }
-
-    # Guard against repeated eigenvalues (Delta == 0).
-    if not saw_squarefree and max_prime_size != float("inf"):
-        q1 = next_prime(max_prime_size)
-        q2 = next_prime(q1)
-        if not M.change_ring(GF(q1)).charpoly().is_squarefree() \
-                and not M.change_ring(GF(q2)).charpoly().is_squarefree():
-            raise Exception("A test suggest that the matrix likely has repeated eigenvalues. The algorithm may not terminate.")
     return relevant
 
-# Uniformizers are used in the second phase of the algorithm. It is convenient to make a
-# uniformizer for P a unit at the other prime ideals over the same prime; this is what "safe" refers to.
+# Uniformizers are used in the second phase of the algorithm. 
+# It is convenient to make a uniformizer for P a unit at the other prime ideals over the same prime.
+# This is what "safe" refers to.
 def _get_safe_uniformizer(P, prime_ideals):
     "Return a uniformizer for P that is a unit at the other prime ideals over the same rational prime."
     pi_local = next(g for g in P.gens() if g not in P ** 2)
@@ -237,11 +240,9 @@ def _get_safe_uniformizer(P, prime_ideals):
     # Reducing this modulo P^2 or J verifies the desired "safe" properties.
     return pi_local * one_mod + (1 - one_mod)
 
-
 def _add_prime_ideals(prime_dict, number_field):
     """
-    Add, under "ideals", the relevant prime ideals P with P^2 dividing the discriminant, and
-    the corresponding safe uniformizers under "uniformizers".
+    Add, under "ideals", the relevant prime ideals P with P^2 dividing the discriminant, and the corresponding safe uniformizers under "uniformizers".
     """
     for p in prime_dict:
         props = prime_dict[p]
@@ -251,21 +252,18 @@ def _add_prime_ideals(prime_dict, number_field):
             relevant = ideals_above_p
         else:
             relevant = [P for P, e in factors_p if e >= 2]
-        props["ideals"] = set(relevant)
+        props["ideals"] = list(relevant)
         props["uniformizers"] = {P: _get_safe_uniformizer(P, ideals_above_p) for P in relevant}
 
-
 def _get_p(ideal, prime_dict):
-    "Return the rational prime p whose recorded ideal set contains the given prime ideal."
+    "Return the rational prime p whose recorded ideal list contains the given prime ideal."
     return next(p for p in prime_dict if ideal in prime_dict[p]["ideals"])
-
 
 def _compute_ideal_column_hnf(ideal):
     "Matrix over ZZ whose columns form the Hermite normal form basis of `ideal` (in integral-basis coordinates)."
     OK = ideal.number_field().maximal_order()
     rows = [[ZZ(c) for c in OK.coordinates(b)] for b in ideal.integral_basis()]
     return Matrix(ZZ, rows).hermite_form().transpose()
-
 
 ## --------------------------------------------------------------------
 ## Fast lattice reduction
@@ -275,7 +273,6 @@ class _LatticeReducer:
     """
     Fast reduction of integer coordinate vectors modulo a full-rank lattice via its row HNF.
     """
-
     def __init__(self, basis_rows):
         H = matrix(ZZ, [list(r) for r in basis_rows]).hermite_form()
         self.d = H.ncols()
@@ -284,44 +281,44 @@ class _LatticeReducer:
     def reduce(self, v):
         "Canonical representative of v in the fundamental domain of the lattice."
         v = list(v)
-        for i in range(min(len(self.H), self.d)):
-            piv = self.H[i][i]
-            if piv:
-                q = v[i] // piv
-                if q:
-                    Hi = self.H[i]
-                    for j in range(i, self.d):
-                        v[j] -= q * Hi[j]
+        for i, Hi in enumerate(self.H):
+            q = v[i] // Hi[i]
+            v[i:] = [x - q * h for x, h in zip(v[i:], Hi[i:])]
         return tuple(v)
-
 
 ## --------------------------------------------------------------------
 ## Fast arithmetic in O_K / N O_K   (used to speed up Step 2)
 ## --------------------------------------------------------------------
-##
-## SageMath's generic quotient rings are slow for the many small systems in Step 2. We instead represent elements of O_K/N by their integral-basis coordinate vectors over Zmod(N) and implement the ring and linear-algebra operations directly. Lookup tables are cached on the engine; one engine is created per number field (see `_arith`).
 
-class OKArith:
-    "Cached coordinate arithmetic in O_K / N O_K, plus residue-ring linear solvers."
+# SageMath's generic quotient rings are slow for the operations in Step 2.  
+# A significant speedup was enabled by instead representing elements of O_K/N by their integral-basis coordinate vectors over Zmod(N) and implementing the ring and linear-algebra operations directly.
+#
+# The engine is divided in three parts sharing one instance and its caches: 
+# * _OKArithCore: coordinate/ring arithmetic, 
+# * _OKArithSolver: ideal-lattice solving, and  
+# * _OKArithResidue:  residue-field maps plus canonical keys.
+# These combined in _OKArith.  They are not meant to be instantiated on their own.  
 
+class _OKArithCore:
+    "Coordinate and ring arithmetic in O_K / N O_K.  Not standalone; use _OKArith."
     def __init__(self, number_field):
         self.K = number_field
         self.OK = number_field.maximal_order()
         self.basis = self.OK.basis()
         self.degree = self.OK.rank()
+        # Field-only hand-managed caches (pure functions of K; persist for the session).
+        self._left_mult = {}
+        self._ideal_hnf_cache = {}
+        self._aux_block_cache = {}
+        self._lattice_reducer_cache = {}
+        self._fp_images_cache = {}
+        self._fp_section_cache = {}
+        self._quotient_module_cache = {}
 
-        self._mult_tables = {}     # N -> basis multiplication table
-        self._left_mult = {}       # (N, coords) -> left-multiplication matrix
-        self._ideal_hnf = {}       # (ideal, N) -> HNF of the ideal over Zmod(N)
-        self._aux_blocks = {}      # (ideal, m, N) -> block-diagonal ideal HNF
-        self._div_matrices = {}    # (ideal, N, denom) -> augmented division matrix
-        self._quot_modules = {}    # ideal -> ZZ^d / I (for canonical residue keys)
-        self._fp_images = {}       # P -> images of the O_K basis in F_P
-        self._fp_sections = {}     # P -> GF(p)-linear section O_K/P -> O_K
-        self._reducers = {}        # ideal -> _LatticeReducer for its ZZ-lattice
-        self._trace_gram = None    # Gram matrix of the trace form on the integral basis
-
-    # --- coordinate <-> element conversions ---------------------------------
+    @staticmethod
+    def _zmod(N):
+        "Coefficient ring Zmod(N) for integral-basis coordinates (this is NOT O_K / N O_K itself)."
+        return Zmod(int(N))
 
     @staticmethod
     def _lift(x):
@@ -329,267 +326,323 @@ class OKArith:
             return ZZ(x.lift())
         try:
             return ZZ(x)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as e:
             raise TypeError(
-                f"OKArith got a non-integral coordinate {x!r} (type {type(x).__name__}). "
-                f"This likely means a ring ELEMENT was passed where an integral-basis "
-                f"COORDINATE VECTOR was expected -- convert it first with arith.coords(x, N).")
+                f"_OKArith expected an integral-basis coordinate, got {x!r} ({type(x).__name__}); "
+                f"convert it first with arith.coords(x, N).") from e
+
+    # --- coordinate <-> element conversions ---------------------------------
+    def coords_matrix(self, stored_vec, N):
+        "A stored vector of coordinate tuples as one n x d Zmod(N) matrix (row i = component i)."
+        return matrix(self._zmod(N), [list(c) for c in stored_vec])
 
     def reduce(self, coords, N):
         "Reduce a coordinate vector modulo N."
-        R = Zmod(int(N))
-        return vector(R, [self._lift(c) for c in coords])
-
-    def coords(self, x, N):
-        "Integral-basis coordinates of x (coerced into O_K), reduced modulo N."
-        R = Zmod(int(N))
-        return vector(R, [ZZ(c) for c in self.OK.coordinates(_to_OK(x, self.K))])
+        return vector(self._zmod(N), [self._lift(c) for c in coords])
 
     def integral_coords(self, x):
         "Exact integral-basis coordinates (over ZZ) of x, coerced into O_K."
         return vector(ZZ, [ZZ(c) for c in self.OK.coordinates(_to_OK(x, self.K))])
 
-    def vector_coords(self, vec, N):
-        "Coordinate representation of a vector of scalars, reduced modulo N."
-        return [self.coords(x, N) for x in vec]
+    def coords(self, x, N):
+        "Integral-basis coordinates of x (coerced into O_K), reduced modulo N."
+        return self.integral_coords(x).change_ring(self._zmod(N))
 
-    def to_OK(self, coords):
+    @cached_method
+    def one_coords(self):
+        "Integral-basis coordinates (over ZZ) of the unit 1 in O_K (a ZZ-basis, so this is exact)."
+        return tuple(ZZ(c) for c in self.integral_coords(self.OK(1)))
+
+    def from_coords(self, coords):
         "Reconstruct the O_K element from an integral-basis coordinate vector."
-        return sum((self._lift(coords[i]) * self.basis[i] for i in range(self.degree)), self.OK(0))
+        return sum((self._lift(c) * b for c, b in zip(coords, self.basis)), self.OK(0))
 
     # --- ring multiplication ------------------------------------------------
+    @cached_method
+    def _structure_matrix_ZZ(self):
+        """Cached d^2 x d integer structure matrix of the integral basis.
 
-    def mult_table(self, N):
-        "Cached products of basis elements, in coordinates modulo N."
-        N = int(N)
-        if N not in self._mult_tables:
-            R = Zmod(N)
-            B = self.basis
-            self._mult_tables[N] = [
-                [vector(R, [ZZ(c) for c in self.OK.coordinates(B[i] * B[j])])
-                 for j in range(self.degree)]
-                for i in range(self.degree)
-            ]
-        return self._mult_tables[N]
+        Column i holds the row-major flattening of the matrix whose column j is
+        coords(b_i * b_j); contracting against coords(a) then yields vec(L(a)).
+        """
+        d = self.degree
+        B = self.basis
+        S = matrix(ZZ, d * d, d)
+        for i in range(d):
+            C_i = column_matrix(
+                ZZ,
+                [vector(ZZ, [ZZ(c) for c in self.OK.coordinates(B[i] * B[j])])
+                 for j in range(d)])
+            S.set_column(i, C_i.list())
+        S.set_immutable()
+        return S
+
+    @cached_method
+    def _structure_matrix(self, N):
+        "Cached structure matrix reduced modulo N (field-only, persists like its ZZ tensor)."
+        S = self._structure_matrix_ZZ().change_ring(self._zmod(N))
+        S.set_immutable()
+        return S
 
     def left_mult(self, a_coords, N):
-        "Cached matrix over Zmod(N) for left multiplication by the element with coords a_coords."
+        """Cached matrix over Zmod(N) for left multiplication by the element with coords a_coords.
+
+        The regular representation is recovered as a single matrix-vector product against the
+        structure matrix rather than a basis-pair loop.
+        """
         N = int(N)
-        a = self.reduce(a_coords, N)
-        key = (N, tuple(int(x) for x in a))
-        if key not in self._left_mult:
-            R = Zmod(N)
+        # Canonical integer key (keeping _lift as the coordinate-vs-element guard); the Sage-vector
+        # build is deferred to the miss branch.
+        key = (N, tuple(self._lift(c) % N for c in a_coords))
+        L = self._left_mult.get(key)
+        if L is None:
             d = self.degree
-            table = self.mult_table(N)
-            cols = []
-            for j in range(d):
-                col = vector(R, [0] * d)
-                for i in range(d):
-                    if a[i] != 0:
-                        col += a[i] * table[i][j]
-                cols.append(col)
-            self._left_mult[key] = Matrix(R, d, d, lambda r, c: cols[c][r])
-        return self._left_mult[key]
+            a = vector(self._zmod(N), key[1])
+            flat = self._structure_matrix(N) * a          
+            L = matrix(self._zmod(N), d, d, list(flat))
+            L.set_immutable()
+            self._left_mult[key] = L
+        return L
 
     def mul(self, a_coords, b_coords, N):
         "Product of two elements given in coordinates, modulo N."
         return self.left_mult(a_coords, N) * self.reduce(b_coords, N)
 
-    def scalar_mul(self, c, a_coords, N):
-        "Multiply a coordinate vector by the rational integer c, modulo N."
-        R = Zmod(int(N))
-        return vector(R, [R(c) * x for x in self.reduce(a_coords, N)])
-
-    def matvec(self, M, vec_coords, N):
-        "Apply an integer matrix M to a coordinate-vector list, modulo N."
-        N = int(N)
-        R = Zmod(N)
-        d = len(vec_coords[0])
-        ncols = M.ncols()
-        assert len(vec_coords) == ncols, "matvec: vector length must equal M.ncols()"
-        out = []
-        for i in range(M.nrows()):
-            s = vector(R, [0] * d)
-            for j in range(ncols):
-                a = ZZ(M[i, j]) % N
-                if a != 0:
-                    s += R(a) * self.reduce(vec_coords[j], N)
-            out.append(s)
-        return out
-
-    def dot(self, u_coords, v_coords, N):
-        "Dot product of two coordinate-vector lists, returned as element coordinates modulo N."
-        N = int(N)
-        total = vector(Zmod(N), [0] * len(u_coords[0]))
-        for i in range(len(u_coords)):
-            total += self.mul(u_coords[i], v_coords[i], N)
-        return total
-
+    # --- Krylov polynomial evaluation and batched moments -------------------
     def eval_poly_krylov(self, poly, krylov, N):
-        "Evaluate poly(X) on a vector using a precomputed Krylov sequence [v, Xv, ...] modulo N."
+        """Evaluate poly(X) on a vector using a precomputed Krylov sequence [W, XW, ...] modulo N.
+
+        Each Krylov entry is an n x d Zmod(N) matrix; each coefficient contributes one matmul
+        (its cached left-multiplication applied to the whole slice at once) and the slices
+        accumulate into the returned n x d matrix.
+        """
         N = int(N)
-        R = Zmod(N)
-        d = len(krylov[0][0])
-        n = len(krylov[0])
-        result = [vector(R, [0] * d) for _ in range(n)]
-        for j, c in enumerate(poly.list()):
-            if j >= len(krylov):
-                break
-            c_coords = self.coords(c, N)
-            for i in range(n):
-                result[i] += self.mul(c_coords, krylov[j][i], N)
+        R = self._zmod(N)
+        coeffs = poly.list()
+        assert len(krylov) >= len(coeffs), "eval_poly_krylov: Krylov sequence shorter than poly"
+        n = krylov[0].nrows()
+        result = matrix(R, n, self.degree)
+        for j in range(len(coeffs)):
+            L = self.left_mult(self.coords(coeffs[j], N), N)
+            result += krylov[j] * L.transpose()          # row i += L * krylov[j][i]
         return result
 
-    # --- ideal lattices and linear solves -----------------------------------
+    @cached_method
+    def _moment_matrix_ZZ(self):
+        """Cached d x d^2 integer moment tensor T with T[l, a*d + b] = coords(basis[a]*basis[b])[l].
 
+        Contracting T against the row-major flattening of the outer products of two coordinate
+        lists yields the coordinates of their O_K bilinear moments.  (Same basis structure
+        constants as _structure_matrix_ZZ, only laid out as a d x d^2 tensor.)
+        """
+        d = self.degree
+        B = self.basis
+        T = matrix(ZZ, d, d * d)
+        for a in range(d):
+            for b in range(d):
+                col = [ZZ(c) for c in self.OK.coordinates(B[a] * B[b])]
+                for l in range(d):
+                    T[l, a * d + b] = col[l]
+        T.set_immutable()
+        return T
+
+    @cached_method
+    def _moment_matrix(self, N):
+        "Cached moment tensor reduced modulo N (field-only, persists like its ZZ tensor)."
+        T = self._moment_matrix_ZZ().change_ring(self._zmod(N))
+        T.set_immutable()
+        return T
+
+    def moments(self, W, Vs, N):
+        """Batched O_K contraction over a Krylov slice.
+
+        W and each Vj in Vs are n x d coordinate matrices.  Returns the d x J matrix whose column j is coords(sum_i W_i * (Vj)_i).  Callers guarantee J >= 1.
+        """
+        R = self._zmod(N)
+        Wt = W.transpose()
+        VB = column_matrix(R, [(Wt * Vj).list() for Vj in Vs])   # d^2 x J, row-major index a*d+b
+        return self._moment_matrix(N) * VB
+
+
+class _OKArithSolver:
+    "Ideal-lattice membership, residue-ring linear solvers, and modular division.  Not standalone."
+    # --- ideal lattices -----------------------------------------------------
     def ideal_hnf(self, ideal, N):
-        "Cached HNF basis matrix of `ideal` over Zmod(N) (columns span the ideal lattice)."
+        "Cached HNF basis matrix of `ideal` over Zmod(N)."
         N = int(N)
-        key = (str(ideal), N)
-        if key not in self._ideal_hnf:
-            self._ideal_hnf[key] = _compute_ideal_column_hnf(ideal).change_ring(Zmod(N))
-        return self._ideal_hnf[key]
+        key = (ideal, N)
+        H = self._ideal_hnf_cache.get(key)
+        if H is None:
+            H = _compute_ideal_column_hnf(ideal).change_ring(self._zmod(N))
+            H.set_immutable()
+            self._ideal_hnf_cache[key] = H
+        return H
+
+    def ideal_vanishes_mod_N(self, ideal, N):
+        """Whether `ideal` reduces to the zero submodule modulo N (its HNF over Zmod(N) is zero).
+        """
+        return self.ideal_hnf(ideal, int(N)).is_zero()
 
     def aux_block(self, ideal, m, N):
         "Cached block-diagonal matrix with m copies of the ideal HNF."
         N = int(N)
-        key = (str(ideal), int(m), N)
-        if key not in self._aux_blocks:
-            self._aux_blocks[key] = block_diagonal_matrix([self.ideal_hnf(ideal, N)] * m)
-        return self._aux_blocks[key]
+        key = (ideal, int(m), N)
+        block = self._aux_block_cache.get(key)
+        if block is None:
+            block = block_diagonal_matrix([self.ideal_hnf(ideal, N)] * int(m))
+            block.set_immutable()
+            self._aux_block_cache[key] = block
+        return block
 
     def lattice_reducer(self, ideal):
         "Cached row-HNF reducer for the ZZ-lattice of `ideal` in integral-basis coordinates."
-        key = str(ideal)
-        reducer = self._reducers.get(key)
+        reducer = self._lattice_reducer_cache.get(ideal)
         if reducer is None:
-            reducer = _LatticeReducer([self.OK.coordinates(self.K(b)) for b in ideal.basis()])
-            self._reducers[key] = reducer
+            reducer = _LatticeReducer([[ZZ(c) for c in self.OK.coordinates(b)]
+                                       for b in ideal.integral_basis()])
+            self._lattice_reducer_cache[ideal] = reducer
         return reducer
 
+    @cached_method
     def trace_gram(self):
         "Cached Gram matrix of the trace form on the integral basis."
-        if self._trace_gram is None:
-            d = self.degree
-            B = self.basis
-            self._trace_gram = matrix(ZZ, [[(B[i] * B[j]).trace() for j in range(d)]
-                                           for i in range(d)])
-        return self._trace_gram
+        d = self.degree
+        B = self.basis
+        return matrix(ZZ, [[(B[i] * B[j]).trace() for j in range(d)] for i in range(d)])
 
+    # --- residue-ring linear solvers ----------------------------------------
     def in_ideal(self, coords, ideal, N):
         "Test whether the coordinate vector lies in `ideal` modulo N*O_K."
+        if self.ideal_vanishes_mod_N(ideal, N):     # ideal = N*O_K: membership is vanishing mod N
+            return self.reduce(coords, N).is_zero()
         try:
             self.ideal_hnf(ideal, N).solve_right(self.reduce(coords, N))
             return True
-        except Exception:
+        except ValueError:   # solve_right signals an unsolvable system with ValueError
             return False
 
-    def solve(self, M_coords, rhs_coords, ideal, N, only_existence=False, return_kernel=False):
-        """
-        Solve M x = rhs over O_K/ideal using Zmod(N) coordinate arithmetic. Auxiliary
-        ideal-lattice variables turn this into a linear system over Zmod(N). Returns a Boolean
-        if only_existence, else a pair (particular solution, kernel basis) in coordinates.
+    def _solve_augmented(self, M_coords, rhs_coords, ideal, N):
+        """Assemble and solve M x = rhs over O_K/ideal via Zmod(N) coordinate arithmetic.
+
+        Returns (M_aug, solution, k); a trivial system gives (None, None, 0).  Propagates the ValueError
+        raised by solve_right when there is no solution.
         """
         N = int(N)
-        R = Zmod(N)
-        d = self.degree
+        R = self._zmod(N)
         m = len(M_coords)
         k = len(M_coords[0]) if m else 0
         if m == 0 or k == 0:
-            return True if only_existence else ([], [])
-
+            return None, None, 0
         M_blocks = [[self.left_mult(M_coords[i][j], N) for j in range(k)] for i in range(m)]
-        M_aug = block_matrix(R, M_blocks).augment(self.aux_block(ideal, m, N))
+        M_aug = block_matrix(R, M_blocks)
+        if not self.ideal_vanishes_mod_N(ideal, N):
+            M_aug = M_aug.augment(self.aux_block(ideal, m, N))
+        rhs = vector(R, [x for row in rhs_coords for x in self.reduce(row, N)])
+        return M_aug, M_aug.solve_right(rhs), k
 
-        rhs_flat = []
-        for row in rhs_coords:
-            rhs_flat.extend(list(self.reduce(row, N)))
-        rhs = vector(R, rhs_flat)
+    def _solution_blocks(self, sol, k, N):
+        "Split a raw solution vector into its k genuine coordinate blocks (dropping auxiliaries)."
+        R = self._zmod(N)
+        d = self.degree
+        return [vector(R, sol[j * d:(j + 1) * d]) for j in range(k)]
 
+    def solve_exists(self, M_coords, rhs_coords, ideal, N):
+        "Whether M x = rhs is solvable over O_K/ideal."
         try:
-            sol = M_aug.solve_right(rhs)
-        except Exception:
-            if only_existence:
-                return False
-            raise ValueError("The system has no solution over the residue ring.")
-        if only_existence:
+            self._solve_augmented(M_coords, rhs_coords, ideal, N)
             return True
+        except ValueError:
+            return False
 
-        # Keep only the genuine coordinates (the rest were auxiliary).
-        sol_coords = [vector(R, sol[j * d:(j + 1) * d]) for j in range(k)]
-        if not return_kernel:
-            return sol_coords, []
-        kernel = [[vector(R, row[j * d:(j + 1) * d]) for j in range(k)]
-                  for row in M_aug.right_kernel_matrix().rows()]
-        return sol_coords, kernel
+    def solve(self, M_coords, rhs_coords, ideal, N):
+        "A particular solution of M x = rhs over O_K/ideal, in coordinates (raises ValueError if none)."
+        M_aug, sol, k = self._solve_augmented(M_coords, rhs_coords, ideal, N)
+        return [] if M_aug is None else self._solution_blocks(sol, k, N)
 
     # --- modular division by a fixed element --------------------------------
-
-    def _div_matrix(self, denominator, ideal, N):
-        "Cached augmented matrix for solving denominator*y = numerator modulo `ideal`."
-        N = int(N)
-        denom = self.coords(denominator, N)
-        key = (str(ideal), N, tuple(int(x) for x in denom))
-        if key not in self._div_matrices:
-            self._div_matrices[key] = self.left_mult(denom, N).augment(self.ideal_hnf(ideal, N))
-        return self._div_matrices[key]
-
     def divide(self, numerator_coords, denominator, ideal, N, target_N, target_ideal=None):
         """
         Return y (coordinates modulo target_N) with denominator*y = numerator modulo `ideal`.
-        Tries the fast cached Zmod(N) solve first; if that fails and target_ideal is given,
-        falls back to exact division in K followed by reduction. The fallback should be rare.
+        Tries the fast Zmod(N) solve first; if that fails and target_ideal is given, falls back
+        to exact division in K followed by reduction. The fallback should be rare.
         """
         N = int(N)
-        target_N = int(target_N)
         rhs = self.reduce(numerator_coords, N)
+        div_matrix = self.left_mult(self.coords(denominator, N), N)
+        if not self.ideal_vanishes_mod_N(ideal, N):
+            div_matrix = div_matrix.augment(self.ideal_hnf(ideal, N))
         try:
-            sol = self._div_matrix(denominator, ideal, N).solve_right(rhs)
-            y = vector(Zmod(N), sol[:self.degree])
+            sol = div_matrix.solve_right(rhs)
+            y = vector(self._zmod(N), sol[:self.degree])
             return self.reduce(y, target_N)
-        except Exception:
+        except ValueError:   
             if target_ideal is None:
                 raise ValueError("Division by the chosen element failed modulo the ideal.")
-            numer = self.to_OK(numerator_coords)
-            q = _OK_to_K_safe(numer, self.K) / _OK_to_K_safe(denominator, self.K)
+            numer = self.from_coords(numerator_coords)
+            q = (self.K)(numer) / (self.K)(denominator)
             q_OK = _fraction_to_OK_mod_ideal(q, target_ideal, self.K)
             return self.coords(q_OK, target_N)
 
-    def divide_to_FP(self, numerator_coords, denominator, ideal, N, P):
-        "Divide by `denominator` modulo `ideal`, reduce modulo P, and return the F_P scalar."
-        coords = self.divide(numerator_coords, denominator, ideal, N,
-                             P.smallest_integer(), target_ideal=P)
-        return self.coords_to_FP(coords, P)
+    def divide_many(self, numerators, denominator, ideal, N, target_N, target_ideal=None):
+        """Batch modular division of several numerators by one shared denominator.
 
+        Builds the divide matrix once and solves for all numerators (stacked as the RHS columns)
+        in a single solve_right; returns the quotient coordinate vectors reduced modulo target_N
+        in input order.  
+        """
+        N = int(N)
+        div_matrix = self.left_mult(self.coords(denominator, N), N)
+        if not self.ideal_vanishes_mod_N(ideal, N):
+            div_matrix = div_matrix.augment(self.ideal_hnf(ideal, N))
+        RHS = column_matrix(self._zmod(N), [self.reduce(num, N) for num in numerators])
+        try:
+            quotient = div_matrix.solve_right(RHS)[:self.degree]   # first d rows = the quotient
+        except ValueError:   # the fast batched solve missed a solution -> per-column fallback
+            return [self.divide(num, denominator, ideal, N, target_N, target_ideal)
+                    for num in numerators]
+        return [self.reduce(col, target_N) for col in quotient.columns()]
+
+class _OKArithResidue:
+    "Residue-field maps O_K -> F_P and canonical residue-class keys.  Not standalone."
     # --- residue-field maps -------------------------------------------------
-
     def fp_images(self, P):
         "Cached images of the O_K basis in the residue field F_P."
-        key = str(P)
-        if key not in self._fp_images:
+        images = self._fp_images_cache.get(P)
+        if images is None:
             FP = P.residue_field()
-            self._fp_images[key] = [_reduce_into(b, FP, self.K) for b in self.basis]
-        return self._fp_images[key]
+            images = [FP(self.K(b)) for b in self.basis]
+            self._fp_images_cache[P] = images
+        return images
 
     def coords_to_FP(self, coords, P):
         "Reduce a coordinate vector to the residue field F_P."
         FP = P.residue_field()
         p = P.smallest_integer()
-        return sum((FP(self._lift(c) % p) * bbar for c, bbar in zip(coords, self.fp_images(P))), FP(0))
+        return sum((FP(self._lift(c) % p) * bbar
+                    for c, bbar in zip(coords, self.fp_images(P))), FP(0))
+
+    def rows_to_FP(self, coord_matrix, P):
+        """Reduce each row (a coordinate vector) of coord_matrix to F_P.
+
+        Returns the length-(#rows) F_P vector of residue-field images.  The lift-then-reduce
+        change_ring is the only cross-modulus idiom guaranteed correct into F_P.
+        """
+        FP = P.residue_field()
+        return coord_matrix.change_ring(ZZ).change_ring(FP) * vector(FP, self.fp_images(P))
 
     def _fp_section(self, P):
         "Cached GF(p)-linear section data used to lift residue-field elements back to O_K."
-        key = str(P)
-        if key not in self._fp_sections:
+        data = self._fp_section_cache.get(P)
+        if data is None:
             p = P.smallest_integer()
             Fp = GF(p)
             FP = P.residue_field()
-            image_coords = [_finite_field_prime_coords(_reduce_into(b, FP, self.K), Fp)
-                            for b in self.basis]
+            image_coords = [_finite_field_prime_coords(img, Fp) for img in self.fp_images(P)]
             f = len(image_coords[0])
             A = Matrix(Fp, f, self.degree, lambda r, c: image_coords[c][r])
-            self._fp_sections[key] = (A, Fp, FP)
-        return self._fp_sections[key]
+            data = (A, Fp, FP)
+            self._fp_section_cache[P] = data
+        return data
 
     def FP_to_OK(self, x, P):
         "Lift x in O_K/P to an explicit O_K representative, preserving exact 0 and 1."
@@ -601,77 +654,179 @@ class OKArith:
             return self.OK(1)
         try:
             coeffs = A.solve_right(_finite_field_prime_coords(x_FP, Fp))
-        except Exception as e:
+        except ValueError as e:
             raise RuntimeError(f"Could not lift residue-field element {x!r} to O_K.") from e
-        return sum((ZZ(coeffs[i].lift()) * self.basis[i] for i in range(self.degree)), self.OK(0))
+        return sum((ZZ(c.lift()) * b for c, b in zip(coeffs, self.basis)), self.OK(0))
 
     def FP_to_coords(self, x, P):
         "Lift x in O_K/P to O_K and return its coordinates modulo p."
         return self.coords(self.FP_to_OK(x, P), P.smallest_integer())
 
     # --- canonical residue keys (for the minpoly dictionaries) --------------
-
     def quotient_module(self, ideal):
         "Cached additive quotient ZZ^d / I used to form canonical residue-class keys."
-        key = str(ideal)
-        if key not in self._quot_modules:
+        Q = self._quotient_module_cache.get(ideal)
+        if Q is None:
             lattice = matrix(ZZ, [[ZZ(c) for c in self.OK.coordinates(b)]
                                   for b in ideal.integral_basis()])
             V = ZZ ** self.degree
-            self._quot_modules[key] = V / V.span(lattice.rows())
-        return self._quot_modules[key]
+            Q = V / V.span(lattice.rows())
+            self._quotient_module_cache[ideal] = Q
+        return Q
 
     def canonical_coords(self, x, ideal):
-        "Canonical integral-basis coordinates of x modulo `ideal`."
-        Q = self.quotient_module(ideal)
-        coords = vector(ZZ, [ZZ(c) for c in self.OK.coordinates(_to_OK(x, self.K))])
-        return tuple(ZZ(c) for c in Q(coords).lift())
+        "Canonical integral-basis coordinates of a coordinate vector x modulo `ideal`."
+        return tuple(ZZ(c) for c in self.quotient_module(ideal)(vector(ZZ, x)).lift())
 
     def residue_key(self, vec, ideal):
-        "Hashable canonical key for the residue class of a vector modulo `ideal`."
+        "Hashable canonical key for the residue class of a (coordinate) vector modulo `ideal`."
         return tuple(self.canonical_coords(x, ideal) for x in vec)
 
+class _OKArith(_OKArithCore, _OKArithSolver, _OKArithResidue):
+    """Cached, field-only coordinate arithmetic in O_K / N O_K, plus residue-ring linear solvers.
 
+    Elements are represented by their integral-basis coordinate vectors over the coefficient
+    ring Zmod(N). 
+    This avoids SageMath's slow generic quotient rings while still  delegating every heavy step to a single C-level matrix product.  
+    Ring arithmetic is purely coordinate-wise over Zmod(N); ideal constraints are imposed separately, as extra linear
+    equations (see ideal_vanishes_mod_N).  
+    
+    Every cache depends only on the field, so one engine is shared across all searches over that field; matrix-scoped data lives on _RunMatrix instead.
+    """
+    def cache_size(self):
+        """Warmth proxy for the shared cache: the number of cached left-multiplication matrices.
+
+        Every other cache saturates within a few samples; left_mult is the only table that keeps
+        growing as new field elements appear, so its size is the right warmup signal for _dispatch.
+        """
+        return len(self._left_mult)
+
+# Shared field-only engines, keyed by the field parent object itself.  
 _ARITH_CACHE = {}
 
-
 def _arith(number_field):
-    "Return the (cached) arithmetic engine for a number field."
-    key = str(number_field.defining_polynomial())
-    engine = _ARITH_CACHE.get(key)
+    "Return the shared field-only arithmetic engine for `number_field` (built on first use)."
+    engine = _ARITH_CACHE.get(number_field)
     if engine is None:
-        engine = OKArith(number_field)
-        _ARITH_CACHE[key] = engine
+        engine = _OKArith(number_field)
+        _ARITH_CACHE[number_field] = engine
     return engine
 
+class _RunMatrix:
+    """Per-search matrix context: the integer run matrix M and its cached reductions.
+
+    All matrix-scoped state lives here rather than on the shared field engine. 
+    This serves to avoid successive or concurrent searches over the same field corrupting one another through the cache.
+
+    Created once per search in the parent (before any @parallel fork, so every worker inherits it) and discarded when the search returns.  Holds a reference to the field-only engine (`arith`) that supplies the underlying coordinate/ring arithmetic the reductions build on.
+    """
+    def __init__(self, arith, M):
+        self.arith = arith
+        M = matrix(ZZ, M)
+        M.set_immutable()
+        self.run_matrix = M
+        self.n = M.nrows()
+        self._mod = {}          # keyed on N
+        self._mod_P = {}        # keyed on prime ideal P
+        self._gamma_p = {}      # keyed on rational prime p (registered pre-fork in the parent)
+        self._gamma_P = {}      # keyed on prime ideal P
+
+    def run_matrix_mod(self, N):
+        "Reduction of the run matrix modulo N, cached on N."
+        N = int(N)
+        MR = self._mod.get(N)
+        if MR is None:
+            MR = self.run_matrix.change_ring(Zmod(N))
+            MR.set_immutable()
+            self._mod[N] = MR
+        return MR
+
+    def matvec(self, W, N):
+        "Apply the run matrix to a coordinate matrix W (rows = component coords) modulo N."
+        return self.run_matrix_mod(N) * W
+
+    def run_matrix_mod_P(self, P):
+        "Reduction of the run matrix into the residue field F_P (direct ZZ->F_P coercion), cached per P."
+        MR = self._mod_P.get(P)
+        if MR is None:
+            MR = self.run_matrix.change_ring(P.residue_field())
+            MR.set_immutable()
+            self._mod_P[P] = MR
+        return MR
+
+    def set_gamma_mod_p(self, p, mat):
+        "Register Gamma(M mod p) over GF(p) for a rational prime p (called in the parent, pre-fork)."
+        mat.set_immutable()
+        self._gamma_p[p] = mat
+
+    def gamma_mod_P(self, P):
+        "Gamma(M mod P) over F_P, lifted from the stored GF(p) matrix through ZZ, cached per P."
+        G = self._gamma_P.get(P)
+        if G is None:
+            p = P.smallest_integer()
+            G = self._gamma_p[p].change_ring(ZZ).change_ring(P.residue_field())
+            G.set_immutable()
+            self._gamma_P[P] = G
+        return G
 
 ## --------------------------------------------------------------------
 ## Residue-field linear solver (used for the level-lift systems)
 ## --------------------------------------------------------------------
 
-def _solve_residue_field(M, vec, prime_ideal, number_field, only_existence=False):
+def _solve_residue_field(M, vec):
     """
-    Solve Mx = vec over the residue field of the given prime ideal. Returns a Boolean if
-    only_existence, else a pair (particular solution, kernel basis).
+    Solve M x = vec over the residue field (operands already live over F_P).  Returns a pair
+    (particular solution, kernel basis); raises ValueError when the system is unsolvable.
     """
-    FP = prime_ideal.residue_field()
-    M_F = M.apply_map(lambda x: _reduce_into(x, FP, number_field))
-    vec_F = vec.apply_map(lambda x: _reduce_into(x, FP, number_field))
-    try:
-        sol_F = M_F.solve_right(vec_F)
-    except Exception:
-        if only_existence:
-            return False
-        raise ValueError("The system of equations has no solution over the residue field.")
-    if only_existence:
-        return True
-    return sol_F, list(M_F.right_kernel().basis())
+    return M.solve_right(vec), list(M.right_kernel().basis())
 
+## --------------------------------------------------------------------
+## Sequential warmup and parallel dispatch
+## --------------------------------------------------------------------
+##
+## Sage's @parallel forks a worker per task, and each worker inherits only a snapshot of the shared arithmetic cache. 
+##  Work done inside a worker never enriches the parent's cache.  So _dispatch runs tasks sequentially to warm the cache and switches to @parallel only once the cache has stopped growing. 
+
+def _dispatch(tasks, compute, store, arith):
+    """
+    Run `compute(*task)` for every task and hand each result to `store`, always in task order.
+
+    Tasks are visited sequentially to warm `arith`'s cache. 
+    Once processing has added nothing to the cache for `_WARMUP_PATIENCE` consecutive tasks, the remainder are dispatched with  @parallel.  
+    Parallel completion order is nondeterministic, so results are collected by task index and only then replayed to `store` in the original order. 
+    This is to keeps the overall search reproducible.
+    """
+    total = len(tasks)
+    done = stable = 0
+    split = total
+    previous_size = arith.cache_size()
+    print()
+    for position in range(total):
+        store(compute(*tasks[position]))
+        done += 1
+        print(f"\rProcessed {done}/{total}", end="", flush=True)
+        size = arith.cache_size()
+        stable = stable + 1 if size == previous_size else 0
+        previous_size = size
+        if stable >= _WARMUP_PATIENCE:
+            split = position + 1
+            break
+    remaining = tasks[split:]
+    if remaining:
+        @parallel
+        def compute_indexed(index, task):
+            return index, compute(*task)
+        results = [None] * len(remaining)
+        for _, (index, result) in compute_indexed(list(enumerate(remaining))):
+            results[index] = result
+            done += 1
+            print(f"\rProcessed {done}/{total}", end="", flush=True)
+        for result in results:               # replay in original task order for reproducibility
+            store(result)
 
 ## --------------------------------------------------------------------
 ## Step 2a --- square roots and level-1 vectors
 ## --------------------------------------------------------------------
-
 def _add_sqrts(prime_dict):
     "For every prime, store the approximate square root Gamma of the characteristic polynomial under 'sqrt'."
     for prime in prime_dict:
@@ -681,22 +836,21 @@ def _add_sqrts(prime_dict):
         prime_dict[prime]["sqrt"] = Fp_x.one() * prod(
             q ** (k // 2) for q, k in charpoly.squarefree_decomposition())
 
-
-def _add_sqrt_kernel(M, prime_dict, number_field):
-    "For every prime, store ker(Gamma(X)) as a matrix with the basis as columns under 'sqrt_kernel'."
+def _add_sqrt_kernel(prime_dict, ctx):
+    """For every prime, store ker(Gamma(X)) as a matrix with the basis as columns under
+    'sqrt_kernel', and register Gamma(M mod p) over GF(p) on the run-matrix context."""
     for p in prime_dict:
         sqrt = prime_dict[p]["sqrt"]
-        sqrt_mat = sqrt(M.apply_map(lambda x: _reduce_into(x, GF(p), number_field)))
+        sqrt_mat = sqrt(ctx.run_matrix.change_ring(GF(p)))
         prime_dict[p]["sqrt_kernel"] = sqrt_mat.right_kernel().basis_matrix().transpose()
+        ctx.set_gamma_mod_p(p, sqrt_mat)
 
-
-def normalize_vector(vec):
+def _normalize_vector(vec):
     "Scale a vector so that its first unit entry is 1."
     for entry in vec:
         if entry.is_unit():
             return vec / entry
     return vec
-
 
 def _projective_normalized_vectors(F, d):
     "Enumerate P^{d-1}(F) by representatives whose first nonzero coordinate is 1."
@@ -711,24 +865,21 @@ def _projective_normalized_vectors(F, d):
                 coords[first + 1 + j] = t
             yield vector(F, coords)
 
-
-def _level1_vectors_for_prime_ideal(P, sqrt_kernel, deg_sqrt, M, number_field):
+def _level1_vectors_for_prime_ideal(P, sqrt_kernel, deg_sqrt, ctx):
     """
-    Compute W_P(1): the vectors in ker(Gamma(X)) mod P with isotropic Krylov space, normalized
-    and returned as O_K representatives in K. 
+    Compute the vectors in ker(Gamma(X)) mod P with isotropic Krylov space, normalized and returned as integral-coordinate tuples.
     """
-    arith = _arith(number_field)
+    arith = ctx.arith
     FP = P.residue_field()
-    kernel_FP = sqrt_kernel.apply_map(lambda x: _reduce_into(x, FP, number_field))
-    M_FP = M.apply_map(lambda x: _reduce_into(x, FP, number_field))
-
+    kernel_FP = sqrt_kernel.change_ring(ZZ).change_ring(FP)
+    M_FP = ctx.run_matrix_mod_P(P)
     dker = kernel_FP.ncols()
     if dker == 0:
         return []
-
-    # We may restrict powers to j < deg(Gamma) since K v lies in ker(Gamma(X)).
-    # For small kernels, direct projective enumeration beats building a subscheme; we fall back to the subscheme only for large kernels.
-    if int(FP.cardinality()) ** max(dker - 1, 0) > 200000:
+    # We may restrict powers to j < deg(Gamma) since K v lies in ker(Gamma(X)).  
+    # For small kernels, direct projective enumeration beats building a subscheme; we fall back to the
+    # subscheme only for large kernels.
+    if int(FP.cardinality()) ** max(dker - 1, 0) > _PROJECTIVE_ENUMERATION_THRESHOLD:
         proj = ProjectiveSpace(FP, dker - 1, 'v')
         v = vector(proj.coordinate_ring().gens())
         equations = [v.dot_product((kernel_FP.transpose() * M_FP ** j * kernel_FP) * v)
@@ -743,110 +894,89 @@ def _level1_vectors_for_prime_ideal(P, sqrt_kernel, deg_sqrt, M, number_field):
             Mpow = M_FP * Mpow
         raw = [kernel_FP * v for v in _projective_normalized_vectors(FP, dker)
                if all(v.dot_product(A * v) == 0 for A in forms)]
-
     return [
-        vector(number_field,
-               [_OK_to_K_safe(arith.FP_to_OK(x, P), number_field) for x in normalize_vector(w)])
+        tuple(tuple(ZZ(c) for c in arith.integral_coords(arith.FP_to_OK(x, P)))
+              for x in _normalize_vector(w))
         for w in raw
     ]
 
+def _compute_single_iso_contractiv_1(prime, P, sqrt_kernel, deg_sqrt, ctx):
+    "Level-1 isotropic/contractive vectors for a single prime ideal."
+    return prime, P, _level1_vectors_for_prime_ideal(P, sqrt_kernel, deg_sqrt, ctx)
 
-def _add_iso_contractiv_1(M, prime_dict, number_field):
+def _add_iso_contractiv_1(prime_dict, ctx):
     "For every prime ideal, compute the level-1 isotropic/contractive vectors under 'iso_contractiv_1'."
-    for p in prime_dict:
-        props = prime_dict[p]
+    tasks = []
+    for prime, props in prime_dict.items():
+        props["iso_contractiv_1"] = {}
         deg_sqrt = props["sqrt"].degree()
-        props["iso_contractiv_1"] = {
-            P: _level1_vectors_for_prime_ideal(P, props["sqrt_kernel"], deg_sqrt, M, number_field)
-            for P in props["ideals"]
-        }
+        for P in props["ideals"]:
+            tasks.append((prime, P, props["sqrt_kernel"], deg_sqrt, ctx))
 
+    def store(result):
+        prime, P, vectors = result
+        prime_dict[prime]["iso_contractiv_1"][P] = vectors
+
+    _dispatch(tasks, _compute_single_iso_contractiv_1, store, ctx.arith)
 
 ## --------------------------------------------------------------------
 ## Step 2b --- minimal polynomials and lifting
 ## --------------------------------------------------------------------
 
-def _get_minimal_poly(vec, level, M, prime_ideal, number_field, min_degree=1):
+def _get_minimal_poly(vec, level, prime_ideal, ctx, min_degree=1):
     """
-    Monic polynomial of minimal degree annihilating `vec` modulo P^level. The minimal degree
-    is non-decreasing in the level, so `min_degree` (the degree at the previous level) lets us
-    pre-build the Krylov sequence and skip doomed low-degree solves.
+    Monic polynomial of minimal degree annihilating `vec` modulo P^level.
+
+    The minimal degree is non-decreasing in the level, so `min_degree` (the degree at the
+    previous level) lets us pre-build the Krylov sequence and skip doomed low-degree solves.
     """
-    arith = _arith(number_field)
+    arith = ctx.arith
+    number_field = arith.K
     p = prime_ideal.smallest_integer()
     N = int(p ** level)
     ideal = prime_ideal ** level
     Kx = PolynomialRing(number_field, "x")
 
-    vec_coords = arith.vector_coords(vec, N)
-    index_unity = next((i for i, x in enumerate(vec) if x == 1), None)
-
-    # Pre-build [v, Xv, ..., X^(min_degree-1) v] without any solve.
-    partial_krylov = [vec_coords]
-    current = vec_coords
+    W = arith.coords_matrix(vec, N)
+    index_unity = next((i for i, x in enumerate(vec) if tuple(x) == arith.one_coords()), None)
+    # Pre-build [W, XW, ..., X^(min_degree-1) W] without any solve.
+    krylov = [W]
     for _ in range(1, min_degree):
-        current = arith.matvec(M, current, N)
-        partial_krylov.append(current)
+        krylov.append(ctx.matvec(krylov[-1], N))
+    current = krylov[-1]
 
-    for degree in range(max(min_degree, 1), M.nrows() + 1):
-        current = arith.matvec(M, current, N)
-
+    for degree in range(max(min_degree, 1), ctx.n + 1):
+        current = ctx.matvec(current, N)
         # Degree-1 fast path: if vec[index_unity] = 1 and X vec = c vec, then c = (X vec)[index_unity].
         if degree == 1 and index_unity is not None:
-            c_coords = current[index_unity]
-            if all(arith.in_ideal(arith.mul(c_coords, vec_coords[i], N) - arith.reduce(current[i], N),
-                                  ideal, N)
-                   for i in range(M.nrows())):
-                c_K = _OK_to_K_safe(arith.to_OK(c_coords), number_field)
+            c_coords = current.row(index_unity)
+            if all(arith.in_ideal(arith.mul(c_coords, W.row(i), N) - current.row(i), ideal, N)
+                   for i in range(ctx.n)):
+                c_K = number_field(arith.from_coords(c_coords))
                 return Kx([-c_K, number_field(1)])
-
-        # Generic solve: express X^d v as a combination of lower powers.
-        system = [[partial_krylov[j][i] for j in range(len(partial_krylov))]
-                  for i in range(M.nrows())]
+        # Generic solve: express X^d v as a combination of lower powers (Krylov rows are the coeffs).
+        system = [[krylov[j].row(i) for j in range(len(krylov))] for i in range(ctx.n)]
         try:
-            coeff_coords, _ = arith.solve(system, current, ideal, N)
-            coeff_K = [_OK_to_K_safe(arith.to_OK(c), number_field) for c in coeff_coords]
+            coeff_coords = arith.solve(system, current, ideal, N)
+            coeff_K = [number_field(arith.from_coords(c)) for c in coeff_coords]
             return Kx([-c for c in coeff_K] + [number_field(1)])
         except ValueError:
-            partial_krylov.append(current)
-
-    raise RuntimeError("Failed to find a minimal polynomial.")
-
+            krylov.append(current)
+    raise RuntimeError(f"Failed to find a minimal polynomial modulo {prime_ideal}^{level}.")
 
 def _prev_level_min_degree(vec, P, level, properties):
     """
-    Lower bound on the minimal-polynomial degree of `vec` modulo P^level. The degree is
-    non-decreasing in the level, so the parent's degree (recorded during lifting under
-    'min_degree_{level}') is a valid bound; falls back to 1 if unavailable.
+    Lower bound on the minimal-polynomial degree of `vec` modulo P^level. 
+    
+    Based on parent's degree (recorded during lifting under'min_degree_{level}') is a valid bound; falls back to 1 if unavailable.
     """
     if level <= 1:
         return 1
     hints = properties.get(f"min_degree_{level}", {}).get(P, {})
     if not hints:
         return 1
-    arith = _arith(P.ring())
+    arith = _arith(P.number_field())
     return hints.get(arith.residue_key(vec, P ** level), 1)
-
-
-def _add_minpolys(level, M, prime_dict, number_field):
-    "Store, under 'minpoly_{level}', a minimal-degree monic annihilator for each vector in iso_contractiv_{level}."
-    arith = _arith(number_field)
-    total = sum(len(prime_dict[p][f"iso_contractiv_{level}"][P])
-                for p in prime_dict for P in prime_dict[p]["ideals"])
-    done = 0
-    print()
-    for p in prime_dict:
-        props = prime_dict[p]
-        props[f"minpoly_{level}"] = {}
-        for P in props["ideals"]:
-            props[f"minpoly_{level}"][P] = {}
-            for vec in props[f"iso_contractiv_{level}"][P]:
-                min_degree = _prev_level_min_degree(vec, P, level, props)
-                minpoly = _get_minimal_poly(vec, level, M, P, number_field, min_degree)
-                props[f"minpoly_{level}"][P][arith.residue_key(vec, P ** level)] = minpoly
-                done += 1
-                print(f"\rProcessed {done}/{total}", end="", flush=True)
-
 
 def _normalize_FP_entries(entries):
     "Scale a tuple of F_P entries so that the first nonzero entry is 1."
@@ -855,102 +985,94 @@ def _normalize_FP_entries(entries):
             return tuple(y / x for y in entries)
     return tuple(entries)
 
-
 def _vector_to_FP(vec, P):
-    "Reduce a vector of scalars to the residue field F_P."
-    arith = _arith(P.ring())
-    p = P.smallest_integer()
-    return [arith.coords_to_FP(arith.coords(x, p), P) for x in vec]
-
+    "Reduce a stored coordinate vector to F_P entries."
+    arith = _arith(P.number_field())
+    return list(arith.rows_to_FP(matrix(ZZ, [list(c) for c in vec]), P))
 
 def _key_to_FP(key, P):
     "Reduce a stored residue key to F_P entries."
-    arith = _arith(P.ring())
+    arith = _arith(P.number_field())
     return [arith.coords_to_FP(coords, P) for coords in key]
-
 
 def _get_stored_minpoly(vec, P, level, properties):
     """
-    Retrieve the stored minimal polynomial for `vec` modulo P^level. Level-1 vectors are
-    tracked only up to scalar multiplication, so at level 1 we fall back to a projective match.
+    Retrieve the stored minimal polynomial for `vec` (a coordinate vector) modulo P^level.
+    Level-1 vectors are tracked only up to scalar multiplication, so at level 1 we fall back to
+    a projective match.
     """
-    arith = _arith(P.ring())
+    arith = _arith(P.number_field())
     minpoly_dict = properties[f"minpoly_{level}"][P]
-
     key = arith.residue_key(vec, P ** level)
     if key in minpoly_dict:
         return minpoly_dict[key]
-
     if level == 1:
         target = _normalize_FP_entries(_vector_to_FP(vec, P))
         for stored_key, poly in minpoly_dict.items():
             if _normalize_FP_entries(_key_to_FP(stored_key, P)) == target:
                 minpoly_dict[key] = poly
                 return poly
-
     raise KeyError(key)
 
-
-def _get_isocon_lifts(vec, P, uniformizer, current_level, minpoly_level, minpoly_1, sqrtpoly, M):
+def _get_isocon_lifts(vec, P, uniformizer, current_level, minpoly_level, minpoly_1, ctx):
     """
-    Lift `vec` from level e to e+1, raising the level of isotropy and contractivity by one, 
-    keeping one entry exactly equal to 1. Returns all lifts, possibly none.
+    Lift `vec` (a coordinate vector) from level e to e+1, raising the level of isotropy and
+    contractivity by one, keeping one entry exactly equal to 1. Returns all lifts, possibly none.
     """
-    number_field = P.ring()
-    arith = _arith(number_field)
+    arith = ctx.arith
     FP = P.residue_field()
     e = current_level
     p = int(P.smallest_integer())
     N = p ** (e + 1)
     ideal = P ** (e + 1)
 
-    vec_coords = arith.vector_coords(vec, N)
-    n = len(vec_coords)
-    index_unity = next((i for i, x in enumerate(vec) if x == 1), None)
+    W = arith.coords_matrix(vec, N)
+    n = W.nrows()
+    index_unity = next((i for i, x in enumerate(vec) if tuple(x) == arith.one_coords()), None)
     if index_unity is None:
         raise ValueError("Expected a normalized vector with one entry exactly equal to 1.")
-    vec_coords[index_unity] = arith.coords(arith.OK(1), N)
+    # The stored '=1' component already reduces to coords(OK(1)) in W; do not force it here.
 
-    M_FP = M.apply_map(lambda x: _reduce_into(x, FP, number_field))
+    M_FP = ctx.run_matrix_mod_P(P)
     deg_level = minpoly_level.degree()
     deg_sum = deg_level + minpoly_1.degree()
 
-    krylov = [vec_coords]
+    krylov = [W]
     while len(krylov) < max(deg_level + 1, deg_sum):
-        krylov.append(arith.matvec(M, krylov[-1], N))
+        krylov.append(ctx.matvec(krylov[-1], N))
 
     pi_e = uniformizer ** e
     pi_e_coords = arith.coords(pi_e, N)
+
+    def divide_to_FP_batch(numerators):
+        "Batch-divide the numerators by pi^e (mod `ideal`), reduce mod p, and map to F_P."
+        quotients = arith.divide_many(numerators, pi_e, ideal, N, p, target_ideal=P)
+        return arith.rows_to_FP(matrix(quotients), P)
 
     # Keep the distinguished unit entry fixed.
     eq_unity = matrix(FP, 1, n, [FP(1) if i == index_unity else FP(0) for i in range(n)])
 
     # Contractivity: Gamma(X) Q_e(X) delta = -Gamma(X) r.
-    sqrt_M_FP = _cast_poly(sqrtpoly, FP, number_field)(M_FP)
-    eq_contractive = _cast_poly(minpoly_level, FP, number_field)(M_FP) * sqrt_M_FP
-    r_FP = vector(FP, [arith.divide_to_FP(rc, pi_e, ideal, N, P)
-                       for rc in arith.eval_poly_krylov(minpoly_level, krylov, N)])
+    sqrt_M_FP = ctx.gamma_mod_P(P)
+    eq_contractive = _cast_poly(minpoly_level, FP)(M_FP) * sqrt_M_FP
+    r_FP = divide_to_FP_batch(arith.eval_poly_krylov(minpoly_level, krylov, N).rows())
     rhs_contractive = -sqrt_M_FP * r_FP
 
+    iso_residue = arith.moments(krylov[0], krylov[:deg_sum], N).columns()
     if p == 2:
         # For p = 2 the 2 w^T X^j delta rows vanish in F_P; reject immediately if isotropy fails.
-        iso_residue = [arith.dot(vec_coords, krylov[j], N) for j in range(deg_sum)]
-        if any(arith.divide_to_FP(rc, pi_e, ideal, N, P) != FP(0) for rc in iso_residue):
+        if not divide_to_FP_batch(iso_residue).is_zero():
             return []
         eqn = eq_contractive.stack(eq_unity)
         rhs = vector(FP, rhs_contractive.list() + [FP(0)])
     else:
-        eq_isotropic = matrix(FP, [
-            [arith.coords_to_FP(arith.scalar_mul(2, krylov[j][i], N), P) for i in range(n)]
-            for j in range(deg_sum)])
-        iso_residue = [arith.dot(vec_coords, krylov[j], N) for j in range(deg_sum)]
-        rhs_isotropy = vector(FP, [-arith.divide_to_FP(rc, pi_e, ideal, N, P) for rc in iso_residue])
+        eq_isotropic = 2 * matrix([arith.rows_to_FP(krylov[j], P) for j in range(deg_sum)])
+        rhs_isotropy = -divide_to_FP_batch(iso_residue)
         eqn = eq_contractive.stack(eq_isotropic).stack(eq_unity)
         rhs = vector(FP, rhs_contractive.list() + rhs_isotropy.list() + [FP(0)])
-
     try:
-        particular, kernel = _solve_residue_field(eqn, rhs, P, number_field)
-    except Exception:
+        particular, kernel = _solve_residue_field(eqn, rhs)
+    except ValueError:
         return []
 
     if kernel:
@@ -963,132 +1085,118 @@ def _get_isocon_lifts(vec, P, uniformizer, current_level, minpoly_level, minpoly
     else:
         solutions = [particular]
 
-    # Assemble lifts omega = w + pi^e delta and verify isotropy over O_K/P^(e+1).
-    check_range = max(deg_sum, 2 * deg_level)
+    # Assemble omega = w + pi^e delta.
+    one = arith.one_coords()
     lifts = []
     for sol in solutions:
-        omega_coords = []
+        omega = []
         for i in range(n):
             delta = arith.reduce(arith.FP_to_coords(sol[i], P), N)
-            omega_coords.append(arith.reduce(vec_coords[i], N) + arith.mul(pi_e_coords, delta, N))
-        omega_coords[index_unity] = arith.coords(arith.OK(1), N)
-
-        Xk, ok = omega_coords, True
-        for j in range(check_range):
-            if not arith.in_ideal(arith.dot(omega_coords, Xk, N), ideal, N):
-                ok = False
-                break
-            if j + 1 < check_range:
-                Xk = arith.matvec(M, Xk, N)
-
-        if ok:
-            entries = [_OK_to_K_safe(arith.to_OK(c), number_field) for c in omega_coords]
-            entries[index_unity] = number_field(1)
-            lifts.append(vector(number_field, entries))
+            omega.append(tuple(ZZ(x) for x in W.row(i) + arith.mul(pi_e_coords, delta, N)))
+        omega[index_unity] = one
+        lifts.append(tuple(omega))
     return lifts
 
+def _compute_single_isocon_lift(prime, P, vec, uniformizer, current_level,
+                                minpoly_level, minpoly_1, ctx):
+    "Level-(e+1) lifts of a single vector, tagged with the parent's minimal-polynomial degree."
+    lifts = _get_isocon_lifts(vec, P, uniformizer, current_level, minpoly_level, minpoly_1, ctx)
+    return prime, P, lifts, minpoly_level.degree()
 
-def _add_iso_contractiv(M, current_level, prime_dict):
+def _add_iso_contractiv(current_level, prime_dict, ctx):
     """
     Lift the vectors to raise the isotropy/contractivity level by one, stored under
     iso_contractiv_{level+1}. Each child also records a lower bound on its minimal-polynomial
     degree (the parent's degree) under min_degree_{level+1}, consumed by `_get_minimal_poly`.
     """
-    total = sum(len(prime_dict[p][f"iso_contractiv_{current_level}_liftable"][P])
-                for p in prime_dict for P in prime_dict[p]["ideals"])
-    done = 0
-    print()
     next_level = current_level + 1
-    for p in prime_dict:
-        props = prime_dict[p]
-        props[f"iso_contractiv_{next_level}"] = {}
-        props[f"min_degree_{next_level}"] = {}
+    arith = ctx.arith
+    tasks = []
+    for prime, props in prime_dict.items():
+        props[f"iso_contractiv_{next_level}"] = {P: [] for P in props["ideals"]}
+        props[f"min_degree_{next_level}"] = {P: {} for P in props["ideals"]}
         for P in props["ideals"]:
-            arith = _arith(P.ring())
             uniformizer = props["uniformizers"][P]
-            sqrt = props["sqrt"]
-            lifted = []
-            degree_hint = {}
             for vec in props[f"iso_contractiv_{current_level}_liftable"][P]:
                 minpoly_level = _get_stored_minpoly(vec, P, current_level, props)
                 minpoly_1 = _get_stored_minpoly(vec, P, 1, props)
-                child_lifts = _get_isocon_lifts(vec, P, uniformizer, current_level,
-                                                minpoly_level, minpoly_1, sqrt, M)
-                for child in child_lifts:
-                    degree_hint[arith.residue_key(child, P ** next_level)] = minpoly_level.degree()
-                lifted += child_lifts
-                done += 1
-                print(f"\rProcessed {done}/{total}", end="", flush=True)
-            props[f"iso_contractiv_{next_level}"][P] = lifted
-            props[f"min_degree_{next_level}"][P] = degree_hint
+                tasks.append((prime, P, vec, uniformizer, current_level,
+                              minpoly_level, minpoly_1, ctx))
 
+    def store(result):
+        prime, P, lifts, parent_degree = result
+        if not lifts:
+            return
+        props = prime_dict[prime]
+        props[f"iso_contractiv_{next_level}"][P].extend(lifts)
+        hint = props[f"min_degree_{next_level}"][P]
+        for child in lifts:
+            hint[arith.residue_key(child, P ** next_level)] = parent_degree
+
+    _dispatch(tasks, _compute_single_isocon_lift, store, arith)
 
 ## --------------------------------------------------------------------
-## Step 2c --- strong isotropy filter (isotropy up to level P^(2e))
+## Step 2c --- strong isotropy filter, fused with the minimal-polynomial pass
 ## --------------------------------------------------------------------
 
-def _is_isoliftable(vec, P, uniformizer, current_level, minpoly_level, M):
+def _is_isoliftable(vec, P, uniformizer, current_level, minpoly_level, ctx):
     """
-    Whether `vec` admits a lift whose Krylov space is isotropic up to level P^(2e), without computing the lifts explicitly.
+    Whether `vec` (a coordinate vector) admits a lift whose Krylov space is isotropic up to level P^(2e), without computing the lifts explicitly.
     """
-    number_field = P.ring()
-    arith = _arith(number_field)
+    arith = ctx.arith
     p = P.smallest_integer()
     e = current_level
     N_e, N_2e = int(p ** e), int(p ** (2 * e))
     ideal_e, ideal_2e = P ** e, P ** (2 * e)
-
     degree = minpoly_level.degree()
     if degree <= 0:
         return False
-
-    vec_coords = arith.vector_coords(vec, N_2e)
-    krylov = [vec_coords]
+    W = arith.coords_matrix(vec, N_2e)
+    krylov = [W]
     while len(krylov) < 2 * degree:
-        krylov.append(arith.matvec(M, krylov[-1], N_2e))
-
+        krylov.append(ctx.matvec(krylov[-1], N_2e))
     pi_e = uniformizer ** e
-    eqn = [[arith.reduce(arith.scalar_mul(2, krylov[j][i], N_2e), N_e)
-            for i in range(len(vec_coords))]
+    eqn = [list((2 * krylov[j]).change_ring(ZZ).change_ring(Zmod(N_e)).rows())
            for j in range(2 * degree)]
-    iso_residue = [arith.dot(vec_coords, krylov[j], N_2e) for j in range(2 * degree)]
-
-    # numerator/pi^e is determined modulo P^e, so we reduce into O_K/P^e; target_ideal=ideal_e
-    # also enables the exact-K fallback when the fast modular solve misses an existing solution.
+    iso_residue = arith.moments(krylov[0], krylov[:2 * degree], N_2e).columns()
     try:
-        rhs = [arith.scalar_mul(-1, arith.divide(rc, pi_e, ideal_2e, N_2e, N_e,
-                                                 target_ideal=ideal_e), N_e)
-               for rc in iso_residue]
-    except NotDivisible:
+        quotients = arith.divide_many(iso_residue, pi_e, ideal_2e, N_2e, N_e, target_ideal=ideal_e)
+    except _NotDivisible:
         return False
-    return arith.solve(eqn, rhs, ideal_e, N_e, only_existence=True)
+    rhs = [-q for q in quotients]
+    return arith.solve_exists(eqn, rhs, ideal_e, N_e)
 
+def _compute_single_minpoly_filter(prime, P, vec, level, ctx, min_degree, uniformizer):
+    "Minimal polynomial and strong-isotropy verdict for a single (coordinate) vector."
+    minpoly = _get_minimal_poly(vec, level, P, ctx, min_degree)
+    is_liftable = _is_isoliftable(vec, P, uniformizer, level, minpoly, ctx)
+    return prime, P, vec, ctx.arith.residue_key(vec, P ** level), minpoly, is_liftable
 
-def _filter_isoliftable(current_level, M, prime_dict, number_field):
-    "Keep the vectors admitting a lift isotropic up to double the current level, under iso_contractiv_{level}_liftable."
-    total = sum(len(prime_dict[p][f"iso_contractiv_{current_level}"][P])
-                for p in prime_dict for P in prime_dict[p]["ideals"])
-    done = 0
-    print()
-    for p in prime_dict:
-        props = prime_dict[p]
-        props[f"iso_contractiv_{current_level}_liftable"] = {}
+def _add_minpolys_and_filter(level, prime_dict, ctx):
+    """
+    Single fused pass over the level-`level` vectors: store a minimal-degree monic annihilator
+    under 'minpoly_{level}' and keep those admitting a lift isotropic up to level P^(2*level)
+    under 'iso_contractiv_{level}_liftable'. 
+    """
+    tasks = []
+    for prime, props in prime_dict.items():
+        props[f"minpoly_{level}"] = {P: {} for P in props["ideals"]}
+        props[f"iso_contractiv_{level}_liftable"] = {P: [] for P in props["ideals"]}
         for P in props["ideals"]:
             uniformizer = props["uniformizers"][P]
-            liftable = []
-            for vec in props[f"iso_contractiv_{current_level}"][P]:
-                minpoly_level = _get_stored_minpoly(vec, P, current_level, props)
-                if _is_isoliftable(vec, P, uniformizer, current_level, minpoly_level, M):
-                    liftable.append(vec)
-                done += 1
-                print(f"\rProcessed {done}/{total}", end="", flush=True)
-            props[f"iso_contractiv_{current_level}_liftable"][P] = liftable
-
+            for vec in props[f"iso_contractiv_{level}"][P]:
+                min_degree = _prev_level_min_degree(vec, P, level, props)
+                tasks.append((prime, P, vec, level, ctx, min_degree, uniformizer))
+    def store(result):
+        prime, P, vec, key, minpoly, is_liftable = result
+        prime_dict[prime][f"minpoly_{level}"][P][key] = minpoly
+        if is_liftable:
+            prime_dict[prime][f"iso_contractiv_{level}_liftable"][P].append(vec)
+    _dispatch(tasks, _compute_single_minpoly_filter, store, ctx.arith)
 
 ## --------------------------------------------------------------------
 ## Level-bound bookkeeping
 ## --------------------------------------------------------------------
-
 def _add_ideal_exponents(prime_dict, number_field):
     "Store, under 'exponent', the greatest exponent E_P with which each prime ideal P can occur in the level ideal."
     for p in prime_dict:
@@ -1105,7 +1213,6 @@ def _add_ideal_exponents(prime_dict, number_field):
                 break
         props["exponent"] = exponents
 
-
 def _get_nonzero_exponent_dict(prime_dict):
     "Return the prime ideals with nonzero exponent in the level bound, mapped to their exponents."
     return {
@@ -1113,7 +1220,6 @@ def _get_nonzero_exponent_dict(prime_dict):
         for p in prime_dict for ideal in prime_dict[p]['ideals']
         if prime_dict[p]["exponent"][ideal] > 0
     }
-
 
 def _get_level_bound(ideal_to_exponent, number_field):
     "Return the level-bound ideal together with a string describing its factorization pattern."
@@ -1125,11 +1231,9 @@ def _get_level_bound(ideal_to_exponent, number_field):
             parts.append(f"P_{index}^{exponent}" if exponent > 1 else f"P_{index}")
     return level_bound, " * ".join(parts)
 
-
 ## --------------------------------------------------------------------
 ## Step 3 --- candidate columns and orthogonal matrices
 ## --------------------------------------------------------------------
-
 def _get_optimal_element(ideal, number_field):
     """
     An element of `ideal` of minimal absolute norm whose valuation at each prime factor matches
@@ -1146,11 +1250,9 @@ def _get_optimal_element(ideal, number_field):
                     return LJ.gens_reduced()[0], J
         J_norm += 1
 
-
 def _unit_residue_coords(E, P, arith, N):
     """
-    Coordinate vectors (mod N) of the unit residues of O_K/E, i.e. those coprime to P
-    (equivalently nonzero in F_P, since E is a prime power). 
+    Coordinate vectors (mod N) of the unit residues of O_K/E, i.e. those coprime to P (equivalently nonzero in F_P, since E is a prime power). 
     """
     # Residues are enumerated over the box fundamental domain of the ideal's row HNF.
     reducer = arith.lattice_reducer(E)
@@ -1163,18 +1265,11 @@ def _unit_residue_coords(E, P, arith, N):
             units.append(cvec)
     return units
 
-
 def _get_CRT_vecs(prime_dict, ideal_to_exponent, helper_ideal, target_ideal, number_field):
     """
-    CRT-lift the scalar multiples of the contractive/(strongly) isotropic vectors into residue
-    classes modulo ell*O_K (= target_ideal).
+    CRT-lift the scalar multiples of the contractive isotropic vectors into residue classes modulo ell*O_K (= target_ideal).
     """
-    #  All arithmetic is routed through the shared OKArith engine modulo N = smallest integer in
-    # target_ideal (N*O_K subset target_ideal, so reducing mod N then mod the ideal lattice is
-    # exact). Results are reduced with the shared row-HNF reducer, folded across primes with
-    # deduplication, collapsed up to sign, and the coordinate -> K conversion is cached.
     arith = _arith(number_field)
-    OK = arith.OK
     d = arith.degree
     N = int(target_ideal.smallest_integer())
     R = Zmod(N)
@@ -1183,11 +1278,9 @@ def _get_CRT_vecs(prime_dict, ideal_to_exponent, helper_ideal, target_ideal, num
     exponentiated = [P ** ideal_to_exponent[P] for P in relevant_primes]
     if not exponentiated:
         return []
-
-    # CRT idempotents (as O_K elements), in integral-basis coordinates modulo N.
+    # CRT scalar multiples (as O_K elements), in integral-basis coordinates modulo N.
     def _nf_ideal(I):
         return number_field.ideal([number_field(g) for g in I.gens()])
-
     exp_frac = [_nf_ideal(E) for E in exponentiated]
     helper_frac = None if helper_ideal.is_trivial() else _nf_ideal(helper_ideal)
     local_ones_coords = []
@@ -1197,48 +1290,39 @@ def _get_CRT_vecs(prime_dict, ideal_to_exponent, helper_ideal, target_ideal, num
             complement.append(helper_frac)
         lo = prod(complement, number_field.ideal(1)).element_1_mod(exp_frac[j])
         local_ones_coords.append(arith.coords(lo, N))
-
     reducer = arith.lattice_reducer(target_ideal)
-
     contributions = []
     for i, P in enumerate(relevant_primes):
         e = ideal_to_exponent[P]
         raw = prime_dict[_get_p(P, prime_dict)][f'iso_contractiv_{e}_liftable'][P]
-
-        # Apply the CRT idempotent to every entry.
-        prepped = [[arith.mul(local_ones_coords[i], arith.coords(x, N), N) for x in v]
+        # Apply the CRT scalar multiples to every entry.  `raw` now holds coordinate vectors.
+        prepped = [[arith.mul(local_ones_coords[i], arith.reduce(x, N), N) for x in v]
                    for v in raw]
         flat = [entry for pvec in prepped for entry in pvec]
         if not flat:
             return []
         counts = [len(pvec) for pvec in prepped]
-
         # Multiply all prepped entries by each unit at once via the cached left-multiplication.
+        # A dict keyed on the reduced tuples is an insertion-ordered set (deterministic dedup).
         Prep = column_matrix(R, flat)
-        contrib = set()
+        contrib = {}
         for uc in _unit_residue_coords(exponentiated[i], P, arith, N):
             cols = (arith.left_mult(uc, N) * Prep).columns()
             idx = 0
             for cnt in counts:
-                contrib.add(tuple(reducer.reduce([int(x) for x in cols[idx + j]])
-                                  for j in range(cnt)))
+                contrib[tuple(reducer.reduce([int(x) for x in cols[idx + j]])
+                              for j in range(cnt))] = None
                 idx += cnt
         contributions.append(list(contrib))
-
     if any(len(c) == 0 for c in contributions):
         return []
-
-    # Fold contributions across primes, reducing and deduplicating as we go.
+    # Fold contributions across primes, reducing and deduplicating (insertion-ordered) as we go.
     current = contributions[0]
     n = len(current[0])
     for nxt in contributions[1:]:
-        combined = set()
-        for a in current:
-            for b in nxt:
-                combined.add(tuple(
-                    reducer.reduce([a[k][t] + b[k][t] for t in range(d)]) for k in range(n)))
-        current = list(combined)
-
+        current = list(dict.fromkeys(
+            tuple(reducer.reduce([a[k][t] + b[k][t] for t in range(d)]) for k in range(n))
+            for a in current for b in nxt))
     # Collapse each pair {v, -v} (columns are needed only up to sign).
     seen, sign_unique = set(), []
     for v in current:
@@ -1248,26 +1332,21 @@ def _get_CRT_vecs(prime_dict, ideal_to_exponent, helper_ideal, target_ideal, num
         seen.add(v); seen.add(neg)
         sign_unique.append(v)
     current = sign_unique
-
     # Convert distinct coordinate tuples back to K, cached.
     entry_cache = {}
-
     def _entry_to_K(coord_tuple):
         val = entry_cache.get(coord_tuple)
         if val is None:
-            val = _OK_to_K_safe(arith.to_OK(vector(ZZ, coord_tuple)), number_field)
+            val = number_field(arith.from_coords(vector(ZZ, coord_tuple)))
             entry_cache[coord_tuple] = val
         return val
-
     return [vector(number_field, [_entry_to_K(entry) for entry in v]) for v in current]
-
 
 def _get_closest_vector_cost(ell, number_field, residue_vecs):
     """
     Distance of each residue-class representative to ell*O_K under the ell-twisted trace norm,
     solved as a closest-vector problem via LLL. 
     """
-    # The LLL data and the "divide by ell" matrix are precomputed once; each residue is then one matrix-vector product plus one CVP call.
     arith = _arith(number_field)
     B_K = [number_field(b) for b in arith.basis]
     r = number_field.degree()
@@ -1298,25 +1377,19 @@ def _get_closest_vector_cost(ell, number_field, residue_vecs):
         residue_minimized_rep[w] = sum(ZZ(rep_coords[i]) * B_K[i] for i in range(r))
     return residue_to_cost, residue_minimized_rep
 
-import warnings
-def _get_max_delta_ball(vecs, ell, residue_to_cost, number_field, tolerance_factor=1.01):
+def _get_max_delta_ball(vecs, ell, residue_to_cost, number_field):
     "Candidate perturbations in the lattice ell*O_K, from the lookahead radius bound."
-    with warnings.catch_warnings():
-        warnings.filterwarnings("error", message="cypari2 leaked") 
     arith = _arith(number_field)
     r = number_field.degree()
 
-    # The radius is a heuristic tolerance bound, so evaluate it in RR. Exact sqrt() here would
-    # compare sums of square roots via QQbar (a compositum of number fields), which is slow and
-    # triggers the cypari2 PARI-stack leak warning.
     max_tau = [max(QQ(residue_to_cost[co]) for co in vec) for vec in vecs]
     sum_tau = [sum(QQ(residue_to_cost[co]) for co in vec) for vec in vecs]
-    max_radius = float(tolerance_factor) * max(
+    max_radius = _TOLERANCE_FACTOR * max(
         (RR(max_tau[i]).sqrt() + RR(r - sum_tau[i] + max_tau[i]).sqrt())
         for i in range(len(vecs)))
 
     B = arith.basis
-    coordinate_lists = IntegralLattice(arith.trace_gram()).short_vectors(floor(max_radius ** 2) + 1)
+    coordinate_lists = IntegralLattice(arith.trace_gram()).short_vectors((max_radius ** 2).floor() + 1)
     deltas = []
     for lst in coordinate_lists:
         deltas += [sum(ell * co[i] * B[i] for i in range(r)) for co in lst]
@@ -1327,8 +1400,7 @@ def _get_max_delta_ball(vecs, ell, residue_to_cost, number_field, tolerance_fact
 #   trace  : the tracial cost ((x/ell)^2).trace()    (lookahead constraint).
 _Candidate = namedtuple("_Candidate", ["val", "emb_sq", "trace"])
 
-
-def _filter_candidates(cand_lists, r, ell_emb_sq, minimal_costs, tolerance_factor=1.01):
+def _filter_candidates(cand_lists, r, ell_emb_sq, minimal_costs):
     """
     Prune candidate values entry-by-entry using the spent-budget constraints (per embedding)
     and the lookahead constraint (tracial norm), iterating until nothing further is pruned.
@@ -1337,34 +1409,29 @@ def _filter_candidates(cand_lists, r, ell_emb_sq, minimal_costs, tolerance_facto
     n = len(cand_lists)
     num_emb = len(ell_emb_sq)
     num_candidates = sum(len(ls) for ls in cand_lists)
-
     new_frozen = True
     while new_frozen:
         new_frozen = False
         frozen = [i for i in range(n) if len(cand_lists[i]) == 1]
         non_frozen = [i for i in range(n) if len(cand_lists[i]) != 1]
-
         # Spent-budget constraint at each real embedding.
         for m in range(num_emb):
             spent = sum(cand_lists[i][0].emb_sq[m] for i in frozen)
-            budget = tolerance_factor * (ell_emb_sq[m] - spent)
+            budget = _TOLERANCE_FACTOR * (ell_emb_sq[m] - spent)
             for i in non_frozen:
                 cand_lists[i] = [c for c in cand_lists[i] if c.emb_sq[m] <= budget]
-
         # Lookahead constraint on the tracial norm.
         spent_tr = sum(cand_lists[i][0].trace for i in frozen)
         minimal_spend = sum(minimal_costs[i] for i in non_frozen)
         for i in non_frozen:
-            budget = tolerance_factor * (r - spent_tr - minimal_spend + minimal_costs[i])
+            budget = _TOLERANCE_FACTOR * (r - spent_tr - minimal_spend + minimal_costs[i])
             cand_lists[i] = [c for c in cand_lists[i] if c.trace <= budget]
-
         if any(len(ls) == 0 for ls in cand_lists):
             return []
         total = sum(len(ls) for ls in cand_lists)
         if total < num_candidates:
             new_frozen = True
             num_candidates = total
-
     return cand_lists
 
 
@@ -1376,7 +1443,6 @@ def _get_lifts_recursive(cand_lists, ell2_K, r, ell_emb_sq, minimal_costs):
     if all(len(ls) == 1 for ls in cand_lists):
         vals = [ls[0].val for ls in cand_lists]
         return [vals] if sum(v * v for v in vals) == ell2_K else []
-
     i_c = next(i for i in range(len(cand_lists)) if len(cand_lists[i]) > 1)
     sols = []
     for c in cand_lists[i_c]:
@@ -1395,9 +1461,7 @@ def _get_lifts(vecs, ell, residue_to_cost, residue_minimized_rep, number_field):
     r = number_field.degree()
     ell2_K = ell ** 2
     ell_emb_sq = tuple(emb(ell2_K) for emb in embeddings)
-
     candidate_cache = {}
-
     def candidates_for(residue):
         cached = candidate_cache.get(residue)
         if cached is None:
@@ -1421,10 +1485,8 @@ def _get_lifts(vecs, ell, residue_to_cost, residue_minimized_rep, number_field):
         # these must lift to 0. Only the nonzero coordinates are searched.
         nonzero_indices = [i for i in range(len(vec)) if vec[i] != 0]
         subvec = [vec[i] for i in nonzero_indices]
-
         cand_lists = [candidates_for(residue) for residue in subvec]
         minimal_costs = [residue_to_cost[residue] for residue in subvec]
-
         for sol in _get_lifts_recursive(cand_lists, ell2_K, r, ell_emb_sq, minimal_costs):
             lifts.append(vector(
                 number_field,
@@ -1432,7 +1494,6 @@ def _get_lifts(vecs, ell, residue_to_cost, residue_minimized_rep, number_field):
                  for i in range(len(vec))]
             ))
         print(f"\rProcessed {done}/{len(vecs)}", end="", flush=True)
-
     # Retain unique vectors up to sign.
     seen, reduced_lifts = set(), []
     for vec in lifts:
@@ -1443,14 +1504,12 @@ def _get_lifts(vecs, ell, residue_to_cost, residue_minimized_rep, number_field):
             seen.add(v)
     return reduced_lifts
 
-
 def _get_completable_recursive(previously_chosen, remaining_candidates):
     "Recursively extend an orthogonal set; it completes to a basis iff its active-coordinate count equals its size."
     dim = len(previously_chosen[0])
     num_active = sum(1 for i in range(dim) if any(c[i] != 0 for c in previously_chosen))
     if num_active > len(previously_chosen) + len(remaining_candidates):
         return []
-
     completable = [previously_chosen] if num_active == len(previously_chosen) else []
     for i in range(len(remaining_candidates)):
         column = remaining_candidates[i]
@@ -1459,9 +1518,9 @@ def _get_completable_recursive(previously_chosen, remaining_candidates):
         completable += _get_completable_recursive(previously_chosen + [column], compatible)
     return completable
 
-
 def _get_completable_subsets(candidate_columns):
     "All subsets of candidate columns completable to an orthogonal matrix by adding standard basis vectors."
+    # Sort once at this boundary so the recursion order is fixed.
     candidate_columns = sorted(candidate_columns,
                                key=lambda col: sum(1 for e in col if e != 0), reverse=True)
     completable = []
@@ -1471,7 +1530,6 @@ def _get_completable_subsets(candidate_columns):
                       if column.dot_product(candidate_columns[j]) == 0]
         completable += _get_completable_recursive([column], compatible)
     return completable
-
 
 def _completable_subsets_to_orth(completable_column_sets, number_field):
     "Add standard basis vectors to each column set to form an orthogonal matrix."
@@ -1483,149 +1541,10 @@ def _completable_subsets_to_orth(completable_column_sets, number_field):
         matrices.append(column_matrix(number_field, col_set).augment(sub_identity))
     return matrices
 
-
 def _filter_conjugacy(M, orthogonal_matrices, number_field):
     "Return the orthogonal matrices Q for which Q^T M Q has entries in the ring of integers."
     return [Q for Q in orthogonal_matrices
             if all(entry.is_integral() for entry in (Q.transpose() * M * Q).list())]
-
-
-## --------------------------------------------------------------------
-## Parallelization
-## --------------------------------------------------------------------
-##
-## Processing many vectors is a major time factor, which motivates parallelizing. For small
-## task counts the @parallel dispatch overhead exceeds the work, and serial execution reuses
-## the per-process arithmetic caches; we therefore fall back to serial below a threshold.
-
-_STEP2_PARALLEL_THRESHOLD = 500
-
-
-@parallel
-def _compute_single_minpoly(prime, P, vec, level, M, number_field, min_degree):
-    arith = _arith(number_field)
-    vec_OK = vector(number_field, [_OK_to_K_safe(_to_OK(x, number_field), number_field) for x in vec])
-    minpoly = _get_minimal_poly(vec_OK, level, M, P, number_field, min_degree)
-    return prime, P, arith.residue_key(vec_OK, P ** level), minpoly
-
-
-def _add_minpolys_parallel(level, M, prime_dict, number_field):
-    "Parallel variant of `_add_minpolys`; the previous level's degree is passed as a lower bound."
-    tasks = []
-    for prime, props in prime_dict.items():
-        for P in props["ideals"]:
-            for vec in props[f"iso_contractiv_{level}"][P]:
-                min_degree = _prev_level_min_degree(vec, P, level, props)
-                tasks.append((prime, P, vec, level, M, number_field, min_degree))
-
-    if len(tasks) < _STEP2_PARALLEL_THRESHOLD:
-        return _add_minpolys(level, M, prime_dict, number_field)
-
-    for props in prime_dict.values():
-        props[f"minpoly_{level}"] = {P: {} for P in props["ideals"]}
-
-    done = 0
-    print()
-    for _, (prime, P, key, minpoly) in _compute_single_minpoly(tasks):
-        prime_dict[prime][f"minpoly_{level}"][P][key] = minpoly
-        done += 1
-        print(f"\rProcessed {done}/{len(tasks)}", end="", flush=True)
-
-
-@parallel
-def _compute_single_iso_contractiv_1(prime, P, sqrt_kernel, deg_sqrt, M, number_field):
-    return prime, P, _level1_vectors_for_prime_ideal(P, sqrt_kernel, deg_sqrt, M, number_field)
-
-
-def _add_iso_contractiv_1_parallel(M, prime_dict, number_field):
-    "Parallel variant of `_add_iso_contractiv_1`."
-    tasks = []
-    for prime, props in prime_dict.items():
-        props["iso_contractiv_1"] = {}
-        deg_sqrt = props["sqrt"].degree()
-        for P in props["ideals"]:
-            tasks.append((prime, P, props["sqrt_kernel"], deg_sqrt, M, number_field))
-
-    if len(tasks) < _STEP2_PARALLEL_THRESHOLD:
-        return _add_iso_contractiv_1(M, prime_dict, number_field)
-
-    done = 0
-    print()
-    for _, (prime, P, vectors) in _compute_single_iso_contractiv_1(tasks):
-        prime_dict[prime]["iso_contractiv_1"][P] = vectors
-        done += 1
-        print(f"\rProcessed {done}/{len(tasks)}", end="", flush=True)
-
-
-@parallel
-def _compute_single_isocon_lift(prime, P, vec, uniformizer, current_level, minpoly_level, minpoly_1, sqrt, M):
-    lifts = _get_isocon_lifts(vec, P, uniformizer, current_level, minpoly_level, minpoly_1, sqrt, M)
-    return prime, P, lifts, minpoly_level.degree()
-
-
-def _add_iso_contractiv_parallel(M, current_level, prime_dict):
-    "Parallel variant of `_add_iso_contractiv` (also records the next-level degree hints)."
-    next_level = current_level + 1
-    tasks = []
-    for prime, props in prime_dict.items():
-        for P in props["ideals"]:
-            uniformizer = props["uniformizers"][P]
-            sqrt = props["sqrt"]
-            for vec in props[f"iso_contractiv_{current_level}_liftable"][P]:
-                minpoly_level = _get_stored_minpoly(vec, P, current_level, props)
-                minpoly_1 = _get_stored_minpoly(vec, P, 1, props)
-                tasks.append((prime, P, vec, uniformizer, current_level, minpoly_level, minpoly_1, sqrt, M))
-
-    if len(tasks) < _STEP2_PARALLEL_THRESHOLD:
-        return _add_iso_contractiv(M, current_level, prime_dict)
-
-    for props in prime_dict.values():
-        props[f"iso_contractiv_{next_level}"] = {P: [] for P in props["ideals"]}
-        props[f"min_degree_{next_level}"] = {P: {} for P in props["ideals"]}
-
-    done = 0
-    print()
-    for _, (prime, P, lifts, parent_degree) in _compute_single_isocon_lift(tasks):
-        props = prime_dict[prime]
-        if lifts:
-            arith = _arith(P.ring())
-            props[f"iso_contractiv_{next_level}"][P].extend(lifts)
-            hint = props[f"min_degree_{next_level}"][P]
-            for child in lifts:
-                hint[arith.residue_key(child, P ** next_level)] = parent_degree
-        done += 1
-        print(f"\rProcessed {done}/{len(tasks)}", end="", flush=True)
-
-
-@parallel
-def _compute_single_filter(prime, P, vec, uniformizer, current_level, minpoly_level, M):
-    return prime, P, vec, _is_isoliftable(vec, P, uniformizer, current_level, minpoly_level, M)
-
-
-def _filter_isoliftable_parallel(current_level, M, prime_dict, number_field):
-    "Parallel variant of `_filter_isoliftable`."
-    tasks = []
-    for prime, props in prime_dict.items():
-        for P in props["ideals"]:
-            uniformizer = props["uniformizers"][P]
-            for vec in props[f"iso_contractiv_{current_level}"][P]:
-                minpoly_level = _get_stored_minpoly(vec, P, current_level, props)
-                tasks.append((prime, P, vec, uniformizer, current_level, minpoly_level, M))
-
-    if len(tasks) < _STEP2_PARALLEL_THRESHOLD:
-        return _filter_isoliftable(current_level, M, prime_dict, number_field)
-
-    for props in prime_dict.values():
-        props[f"iso_contractiv_{current_level}_liftable"] = {P: [] for P in props["ideals"]}
-
-    done = 0
-    print()
-    for _, (prime, P, vec, is_liftable) in _compute_single_filter(tasks):
-        if is_liftable:
-            prime_dict[prime][f"iso_contractiv_{current_level}_liftable"][P].append(vec)
-        done += 1
-        print(f"\rProcessed {done}/{len(tasks)}", end="", flush=True)
-
 
 ## --------------------------------------------------------------------
 ## Main driver
@@ -1642,17 +1561,18 @@ def search_orthogonal_matrices(M, number_field, max_prime_size=10000):
         discriminant tractable. A finite value is necessary for large problems. For small problems, one can use float("inf") for exact computation.
     :returns: A list of orthogonal matrices Q with Q^T M Q over O_K. If max_prime_size is large
         enough, this is complete up to signed column permutations.
+
+    Repeated calls with the same field reuse a shared, field-only arithmetic cache.
     """
     _cospectral_banner("Searching orthogonal matrices over number field")
     return _search_orthogonal_matrices(M, number_field, max_prime_size)
 
-
 def _search_orthogonal_matrices(M, number_field, max_prime_size=10000):
     if not number_field.is_totally_real():
-        raise Exception("The number field is not totally real.")
+        raise ValueError(f"The number field {number_field} is not totally real.")
     M = Matrix(ZZ, M)
+    ctx = _RunMatrix(_arith(number_field), M)   # matrix-scoped state; kept off the shared field engine
     identity = identity_matrix(number_field, M.ncols())
-
     print("Progress report".center(70, "-"))
     print()
     print("Input summary:")
@@ -1663,7 +1583,6 @@ def _search_orthogonal_matrices(M, number_field, max_prime_size=10000):
     print(f"* Field degree: {number_field.degree()}")
     print(f"* Prime size threshold: {max_prime_size}")
     print()
-
     # ---- Step 1: squared ideal divisors of the discriminant ----
     print("Step 1: Get squared ideal divisors of discriminant".center(70, "·"))
     print()
@@ -1671,104 +1590,80 @@ def _search_orthogonal_matrices(M, number_field, max_prime_size=10000):
         ramified_primes = nf_disc.prime_divisors()
     with _time_block("Computing discriminant prime factorization over Z"):
         prime_dict = _get_relevant_primes(M, ramified_primes, max_prime_size)
-
     if len(prime_dict) == 0:
         if max_prime_size != float("inf"):
-            print("The discriminant is not divisible by any ramified primes or primes squared, "
-                  "for primes below the given threshold.")
+            print("The discriminant is not divisible by any ramified primes or primes squared, for primes below the given threshold.")
         else:
-            print("The discriminant is not divisible by any ramified primes or primes squared. "
-                  "There do not exist any non-trivial orthogonal matrices over the given number "
-                  "field with Q^TXQ again integral.")
+            print("The discriminant is not divisible by any ramified primes or primes squared. There do not exist any non-trivial orthogonal matrices over the given number field with Q^TXQ again integral.")
         return [identity]
-
     print(f"-> Found {len(prime_dict)} relevant primes, namely p={', '.join(map(str, prime_dict))}")
     with _time_block("Computing prime ideal factorization"):
         _add_prime_ideals(prime_dict, number_field)
-    print(f"-> Found a total of {sum(len(v['ideals']) for v in prime_dict.values())} relevant prime ideals. "
-          f"Specifically, {', '.join(str(len(v['ideals'])) for v in prime_dict.values())} relevant ideals above "
-          f"p={', '.join(map(str, prime_dict))}.")
+    print(f"-> Found a total of {sum(len(v['ideals']) for v in prime_dict.values())} relevant prime ideals. Specifically, {', '.join(str(len(v['ideals'])) for v in prime_dict.values())} relevant ideals above p={', '.join(map(str, prime_dict))}.")
     print()
     print("Square-free sufficient condition is not applicable. Starting search for potential orthogonal matrices.")
     print()
-
     # ---- Step 2: level bounds ----
     print("Step 2: Level bounds".center(70, "·"))
     print()
     with _time_block("Computing approximate square root of characteristic polynomial"):
         _add_sqrts(prime_dict)
     sqrt_degrees = [prime_dict[p]["sqrt"].degree() for p in prime_dict]
-    print(f"-> Found sqrt polynomials with degrees ranging from {np.min(sqrt_degrees)} to {np.max(sqrt_degrees)}")
+    print(f"-> Found sqrt polynomials with degrees ranging from {min(sqrt_degrees)} to {max(sqrt_degrees)}")
     with _time_block("Computing kernel of square root"):
-        _add_sqrt_kernel(M, prime_dict, number_field)
+        _add_sqrt_kernel(prime_dict, ctx)
     with _time_block("Computing vectors with isotropic and contractive Krylov space of level 1"):
-        _add_iso_contractiv_1_parallel(M, prime_dict, number_field)
-
+        _add_iso_contractiv_1(prime_dict, ctx)
     def _count(key):
         return sum(len(prime_dict[p][key][P]) for p in prime_dict for P in prime_dict[p]['ideals'])
-
     num_vectors = _count('iso_contractiv_1')
-    print(f"-> Found a total of {num_vectors} relevant vectors over all prime ideals together. "
-          f"(Here and below, vectors are counted up to multiplication by units.)")
+    print(f"-> Found a total of {num_vectors} relevant vectors over all prime ideals together. (Here and below, vectors are counted up to multiplication by units.)")
     if num_vectors == 0:
         return [identity]
-
     current_level = 1
     while num_vectors > 0:
-        with _time_block(f"Computing minimal polynomials at level {current_level}"):
-            _add_minpolys_parallel(current_level, M, prime_dict, number_field)
+        with _time_block(f"Computing minimal polynomials and filtering isotropy at level {current_level}"):
+            _add_minpolys_and_filter(current_level, prime_dict, ctx)
         minpoly_degrees = [poly.degree() for p in prime_dict
                            for poly_dict in prime_dict[p][f"minpoly_{current_level}"].values()
                            for poly in poly_dict.values()]
-        print(f"-> Found polynomials with degrees ranging from {np.min(minpoly_degrees)} to {np.max(minpoly_degrees)}")
-
-        with _time_block("Filtering for vectors that admit lift with stronger isotropy"):
-            _filter_isoliftable_parallel(current_level, M, prime_dict, number_field)
+        print(f"-> Found polynomials with degrees ranging from {min(minpoly_degrees)} to {max(minpoly_degrees)}")
         num_vectors = _count(f'iso_contractiv_{current_level}_liftable')
         print(f"-> Reduced to {num_vectors} liftable vectors.")
-
         if num_vectors > 0:
-            with _time_block(f"Computing vectors with isotropic and contractive Krylov space "
-                             f"of level {current_level + 1}"):
-                _add_iso_contractiv_parallel(M, current_level, prime_dict)
+            with _time_block(f"Computing vectors with isotropic and contractive Krylov space of level {current_level + 1}"):
+                _add_iso_contractiv(current_level, prime_dict, ctx)
             num_vectors = _count(f'iso_contractiv_{current_level + 1}')
             print(f"-> Found a total of {num_vectors} relevant vectors over all prime ideals together.")
             if num_vectors > 0:
                 current_level += 1
         elif current_level == 1:
             return [identity]
-
     _add_ideal_exponents(prime_dict, number_field)
     print()
     ideal_to_exponent = _get_nonzero_exponent_dict(prime_dict)
     level_bound, level_str = _get_level_bound(ideal_to_exponent, number_field)
     print(f"Bound on the level has factorization pattern {level_str} and norm {int(level_bound.absolute_norm())}.")
     print()
-
     # ---- Step 3: construct orthogonal vectors and matrices ----
     print("Step 3: Construct orthogonal vectors and matrix".center(70, "·"))
     print()
     print("Iterating over exponent sequences for the column vectors.")
-
     column_candidates = []
     exponent_ranges = [[(P, k) for k in range(e + 1)] for P, e in ideal_to_exponent.items()]
     for paired_seq in itertools_product(*exponent_ranges):
         local = dict(paired_seq)
         if all(k == 0 for k in local.values()):
             continue
-
         vec_level, level_str = _get_level_bound(local, number_field)
         print()
         print(f"Considering ideal with factorization pattern {level_str} and norm {int(vec_level.absolute_norm())}.")
-
         with _time_block("Computing suitable element of ideal"):
             ell, helper_ideal = _get_optimal_element(vec_level, number_field)
             ell_ideal = number_field.ideal(ell)
         print(f"-> Found element with norm {int(abs(ell.norm()))}.")
-
         with _time_block("Construct residue vectors"):
             residue_vecs = _get_CRT_vecs(prime_dict, local, helper_ideal, ell_ideal, number_field)
-
         with _time_block("Filtering vectors based on tracial norm costs"):
             residue_to_cost, residue_minimized_rep = _get_closest_vector_cost(ell, number_field, residue_vecs)
             filtered_vecs = [vec for vec in residue_vecs
@@ -1782,18 +1677,15 @@ def _search_orthogonal_matrices(M, number_field, max_prime_size=10000):
                 unique_vecs.append(vec)
         filtered_vecs = unique_vecs
         print(f"-> Reduced from {len(residue_vecs)} to {len(filtered_vecs)} vectors.")
-
         if filtered_vecs:
             with _time_block("Lifting residue vectors to ring of integers"):
                 lifted_vecs = _get_lifts(filtered_vecs, ell, residue_to_cost, residue_minimized_rep, number_field)
             print(f"-> Found {len(lifted_vecs)} lifts.")
             column_candidates += [v / ell for v in lifted_vecs]
-
     print()
     print(f"Found {len(column_candidates)} non-trivial candidate column vectors.")
     if len(column_candidates) == 0:
         return [identity]
-
     with _time_block("Composing orthogonal matrices"):
         completable = _get_completable_subsets(column_candidates)
         if len(completable) == 0:
@@ -1801,7 +1693,5 @@ def _search_orthogonal_matrices(M, number_field, max_prime_size=10000):
             return [identity]
         orthogonal_matrices = _filter_conjugacy(
             M, _completable_subsets_to_orth(completable, number_field), number_field)
-
-    print(f"-> Found {len(orthogonal_matrices)} non-trivial orthogonal matrices whose "
-          f"conjugation action lands in the ring of integers.")
+    print(f"-> Found {len(orthogonal_matrices)} non-trivial orthogonal matrices whose conjugation action lands in the ring of integers.")
     return orthogonal_matrices + [identity]
