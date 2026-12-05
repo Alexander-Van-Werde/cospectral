@@ -23,9 +23,10 @@ It you refer to this module, then it is recommended to mention the version numbe
 `cospectral` is built on top of [SageMath](https://www.sagemath.org/), free open-source
 software licensed under the GPL. SageMath must be installed separately.
 
-> ⚠️ The code has so far only been tested with **SageMath 10.9**.
+The tests pass with SageMath 10.8, 10.9 and 10.10, and with passagemath 10.8.
 
 Tests to check if the module is working correctly can be found at [https://github.com/Alexander-Van-Werde/cospectral](https://github.com/Alexander-Van-Werde/cospectral).
+
 ## Example
 
 ```python

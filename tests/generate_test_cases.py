@@ -1,18 +1,16 @@
 """Generates test cases for ``search_orthogonal_matrices``.
 
-For a given (small) dimension, this exhaustively enumerates symmetric integer matrices whose squared Frobenius norm is at most ``norm_bound``, groups them into cospectral classes, and computes an orthogonal matrix relating each cospectral pair. Successfully generated cases are saved to disk for later testing.
+For a given (small) dimension, this exhaustively enumerates symmetric integer matrices X with sum_{i<=j} X_ij^2 <= ``norm_bound`` (the bound in the paper's statement of what was tested), groups them into cospectral classes, and computes an orthogonal matrix relating each cospectral pair. Successfully generated cases are saved to disk for later testing.
 
 Some cases may be skipped when the set-up computation is too slow (e.g. it lands in a large number field); raising ``timeout`` reduces how often this happens, but skips are harmless.
+
+Usage: ``python generate_test_cases.py`` writes ``cases/Z_all.jsonl`` (``cases/Z_heavy.jsonl`` is a selection of it by search time; see README.md). ``cases/Z_light.jsonl`` is not generated here: it is the upstream sample, made with the earlier bound sum_{i,j} X_ij^2 <= 25; see README.md.
 """
 
 
-# Configuration
-dim = 3
-norm_bound = 25
-num_tests = 10  # Use None to generate all cases
-
+# Configuration: (dimension, bound on sum_{i<=j} X_ij^2, number of evenly spaced pairs or None for all)
+configs = [(2, 100, None), (3, 25, None), (4, 10, 40)]
 timeout = 60
-output_file = 'cospectral_test_cases.sobj'
 
 
 # Imports
@@ -22,13 +20,13 @@ import warnings
 from collections import defaultdict
 
 from sage.all import (
-    AA, QQ, ZZ, Matrix, NumberField, alarm, cancel_alarm, matrix, polygen,
-    save, vector, zero_matrix,
+    AA, QQ, ZZ, Matrix, NumberField, matrix, polygen, vector, zero_matrix,
 )
+from case_files import save_cases
+from sage.parallel.decorate import fork
 from sage.rings.qqbar import number_field_elements_from_algebraics
 from sage.libs.pari import pari
 from cypari2.handle_error import PariError
-from cysignals.alarm import AlarmInterrupt
 
 # Silence the spurious "cypari2 leaked N bytes on the PARI stack" RuntimeWarning raised during algebraic-number arithmetic. This is diagnostic noise, not a real leak.
 warnings.filterwarnings("ignore", message="cypari2 leaked.*", category=RuntimeWarning)
@@ -52,23 +50,21 @@ def canonical_form(M, n, group):
     )
 
 
-# Symmetric integer matrices with bounded squared Frobenius norm
+# Symmetric integer matrices with bounded entries
 def generate_symmetric_int_matrices(n, norm_bound):
-    """Yield every symmetric n x n integer matrix with ||M||_F^2 <= norm_bound."""
-    # Off-diagonal entries appear twice in the Frobenius norm, hence weight 2.
-    positions = [(i, i, 1) for i in range(n)]
-    positions += [(i, j, 2) for i in range(n) for j in range(i + 1, n)]
+    """Yield every symmetric n x n integer matrix with sum_{i<=j} M_ij^2 <= norm_bound."""
+    positions = [(i, j) for i in range(n) for j in range(i, n)]
     M = [[0] * n for _ in range(n)]
 
     def rec(idx, budget):
         if idx == len(positions):
             yield tuple(tuple(row) for row in M)
             return
-        i, j, weight = positions[idx]
-        vmax = int(math.isqrt(budget // weight))
+        i, j = positions[idx]
+        vmax = math.isqrt(budget)
         for v in range(-vmax, vmax + 1):
             M[i][j] = M[j][i] = v
-            yield from rec(idx + 1, budget - weight * v * v)
+            yield from rec(idx + 1, budget - v * v)
         M[i][j] = M[j][i] = 0
 
     yield from rec(0, norm_bound)
@@ -169,9 +165,8 @@ def _evenly_spaced(items, count):
     return [items[round(i * step)] for i in range(count)]
 
 
-def generate_cospectral_test_cases(dim, norm_bound, timeout=30, max_factor_degree=None,
-                                   num_tests=None, output_file='cospectral_test_cases.sobj'):
-    """Enumerate cospectral pairs, compute each orthogonal matrix, and save the cases."""
+def generate_cospectral_test_cases(dim, norm_bound, timeout=30, max_factor_degree=None, num_tests=None):
+    """Enumerate cospectral pairs and compute each orthogonal matrix."""
     all_pairs = []
     for charpoly, mats in cospectral_classes(dim, norm_bound).items():
         if max_factor_degree is not None and \
@@ -188,18 +183,21 @@ def generate_cospectral_test_cases(dim, norm_bound, timeout=30, max_factor_degre
 
     print(f"Generating {len(all_pairs)} test case(s) (dim={dim}, norm<={norm_bound})...")
 
+    # Each set-up runs in a forked subprocess: interrupting PARI with an alarm instead can leave it broken
+    # for later computations (observed: "PariError: mt: please use export(x)").
+    setup = fork(smallest_orthogonal_matrix_field, timeout=timeout)
     cases, skipped = [], []
     for _, cf1, cf2 in all_pairs:
         X, Y = Matrix(ZZ, cf1), Matrix(ZZ, cf2)
         try:
-            alarm(timeout)
-            K, Q = smallest_orthogonal_matrix_field(X, Y)
-            cancel_alarm()
-        except (AlarmInterrupt, MemoryError) as exc:
-            cancel_alarm()
-            skipped.append((dim, cf1, cf2, repr(exc)))
+            result = setup(X, Y)
+        # ProcessLookupError: Sage's fork timeout tried to kill a child that had just exited (race).
+        except (MemoryError, PariError, ProcessLookupError) as exc:
+            result = repr(exc)
+        if isinstance(result, str):  # timed out or failed
+            skipped.append((dim, cf1, cf2, result))
             continue
-
+        K, Q = result
         cases.append((dim, X, Y, K, Q))
 
     print("-" * 50)
@@ -212,16 +210,16 @@ def generate_cospectral_test_cases(dim, norm_bound, timeout=30, max_factor_degre
         print(f"  Field degrees   : min={degrees[0]}, max={degrees[-1]}")
 
     if skipped:
-        print("Skipped (set-up too slow within timeout):")
+        print("Skipped (set-up timed out or failed):")
         for _, cf1, cf2, reason in skipped:
             print(f"  dim={dim}: {cf1} ~ {cf2} ({reason})")
-
-    save(cases, output_file)
-    print(f"Saved {len(cases)} case(s) to {output_file!r}.")
 
     return cases, skipped
 
 
-generate_cospectral_test_cases(dim=dim, norm_bound=norm_bound, timeout=timeout,
-                               max_factor_degree=None, num_tests=num_tests,
-                               output_file=output_file)
+if __name__ == "__main__":
+    cases = []
+    for dim, norm_bound, num_tests in configs:
+        cases += generate_cospectral_test_cases(dim, norm_bound, timeout=timeout, num_tests=num_tests)[0]
+        save_cases(cases, 'cases/Z_all.jsonl')   # after each dimension, so a crash keeps the finished part
+        print(f"Saved {len(cases)} case(s) to cases/Z_all.jsonl.")

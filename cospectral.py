@@ -1,4 +1,4 @@
-"""Algorithms for the cospectrality of integer matrices. Version 0.0.3.
+"""Algorithms for the cospectrality of integer matrices. Version 0.0.4.
 
 Main method
 -----------
@@ -16,7 +16,7 @@ SageMath dependency
 The code is built on top of SageMath (https://www.sagemath.org/), which is free open source software licensed under the GPL license.  
 SageMath has to be installed separately to use the package.  
 
-Please be warned that the code has thus far only been tested with SageMath 10.9. 
+The code has been tested with SageMath 10.8, 10.9 and 10.10.
 Tests to check if the module is working correctly can be found at https://github.com/Alexander-Van-Werde/cospectral. 
 
 Example
@@ -112,7 +112,7 @@ from sage.rings.real_mpfr import RR
 from sage.schemes.projective.projective_space import ProjectiveSpace
 
 __all__ = ["search_orthogonal_matrices"]
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 ## --------------------------------------------------------------------
 ## Arbitrary constants
@@ -169,6 +169,16 @@ def _to_OK(x, number_field):
 def _cast_poly(poly, ring):
     "Reduce every coefficient of poly into `ring` and return the polynomial."
     return PolynomialRing(ring, name=poly.variable_name())([ring(c) for c in poly.list()])
+
+# SageMath 10.10 corrupts matrices over Z/N derived from large FLINT matrices (as built by block_matrix and stack).
+# Its solve_right then rejects valid solutions over a prime field. The following function is a patch for this;
+# tests/run_solver_tests.py checks that the solvers behave correctly.
+def _solve_right(A, b):
+    "A solution x of A x = b for a vector b; raises ValueError if there is none."
+    x = A.solve_right(b, check=False)   # check=False skips Sage's faulty test of A x == b
+    if not (A * x - b).is_zero():
+        raise ValueError("matrix equation has no solution")
+    return x
 
 def _fraction_to_OK_mod_ideal(value, ideal, number_field):
     """
@@ -525,7 +535,7 @@ class _OKArithSolver:
         """Assemble and solve M x = rhs over O_K/ideal via Zmod(N) coordinate arithmetic.
 
         Returns (M_aug, solution, k); a trivial system gives (None, None, 0).  Propagates the ValueError
-        raised by solve_right when there is no solution.
+        raised by _solve_right when there is no solution.
         """
         N = int(N)
         R = self._zmod(N)
@@ -538,7 +548,7 @@ class _OKArithSolver:
         if not self.ideal_vanishes_mod_N(ideal, N):
             M_aug = M_aug.augment(self.aux_block(ideal, m, N))
         rhs = vector(R, [x for row in rhs_coords for x in self.reduce(row, N)])
-        return M_aug, M_aug.solve_right(rhs), k
+        return M_aug, _solve_right(M_aug, rhs), k
 
     def _solution_blocks(self, sol, k, N):
         "Split a raw solution vector into its k genuine coordinate blocks (dropping auxiliaries)."
@@ -596,7 +606,8 @@ class _OKArithSolver:
             div_matrix = div_matrix.augment(self.ideal_hnf(ideal, N))
         RHS = column_matrix(self._zmod(N), [self.reduce(num, N) for num in numerators])
         try:
-            quotient = div_matrix.solve_right(RHS)[:self.degree]   # first d rows = the quotient
+            # lift(): in SageMath 10.10, slicing this solution can crash when RHS has many columns (see _solve_right)
+            quotient = div_matrix.solve_right(RHS).lift()[:self.degree]   # first d rows = the quotient
         except ValueError:   # the fast batched solve missed a solution -> per-column fallback
             return [self.divide(num, denominator, ideal, N, target_N, target_ideal)
                     for num in numerators]
@@ -778,7 +789,7 @@ def _solve_residue_field(M, vec):
     Solve M x = vec over the residue field (operands already live over F_P).  Returns a pair
     (particular solution, kernel basis); raises ValueError when the system is unsolvable.
     """
-    return M.solve_right(vec), list(M.right_kernel().basis())
+    return _solve_right(M, vec), list(M.right_kernel().basis())
 
 ## --------------------------------------------------------------------
 ## Sequential warmup and parallel dispatch
