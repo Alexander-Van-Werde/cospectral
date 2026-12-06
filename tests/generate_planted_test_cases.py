@@ -11,7 +11,7 @@ then hides the structure: the case is (P^T X P, P^T Y P, K, P^T Q0 P) with Y = Q
 
 The search must run with a finite ``max_prime_size`` here (the discriminant of X is too large to factor), so every
 prime in the level of Q0 is required to be at most ``max_prime_size``; the runner uses the same value.
-Nothing from cospectral.py is used.
+Nothing from the cospectral package is used.
 
 Usage: ``python generate_planted_test_cases.py [light|heavy]`` writes ``cases/planted_<suite>.jsonl`` and prints the
 structure of each case: level ideal (prime, residue degree f, ramification e, exponent), number of non-trivial
@@ -104,7 +104,7 @@ blocks_heavy = [
     (CUBIC, 9, blocks(*[['a', 1, 1]] * 3)),
     (QQ_, 8, blocks([1, 1, 1], [2, 2, 1])),                                 # column levels 3 and 9
     (QQ_, 14, blocks([1, 1, 1, 1], ones(8))),                               # column levels 2 and 4
-    (SQRT2, 13, blocks(*[[3, 1, 1]] * 4)),                                  # inert 11 (F_121), subscheme route in Step 2b
+    (SQRT2, 13, blocks(*[[3, 1, 1]] * 4)),                                  # inert 11 (F_121), large residue field in Step 2b
 ]
 suites = {
     'light': [(case, 0) for case in dense_light + blocks_light],

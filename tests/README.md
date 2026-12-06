@@ -10,10 +10,11 @@ Alternatively, if you have a Python installation where `import sage.all` works:
 PYTHONPATH=.. python run_cospectral_tests.py
 ```
 
-This checks if the algorithm returns correct outputs on 134 precomputed examples, and runs checks on some specific internal functions. It takes one to three minutes and should end with
+This checks if the algorithm returns correct outputs on 134 precomputed examples, and runs checks on its intermediate steps and on some specific internal functions. It takes about two and a half minutes and should end with
 
 ```
 No failures: every orthogonal matrix was recovered and every output is valid.
+Unit tests: ok
 Linear solvers: ok
 ```
 
@@ -30,7 +31,7 @@ against regressions.) A case is **errored** if the search exceeds the runner's t
 
 ## Families of cases
 
-No code from `cospectral.py` is used to generate the cases.
+No code from the `cospectral` package is used to generate the cases.
 
 - **Z** (`generate_test_cases.py`): all cospectral pairs of small symmetric integer matrices (n ≤ 4), with Q over the
   smallest field that relates them.
@@ -45,10 +46,12 @@ The planted and switching searches use `max_prime_size = 100`, the others `inf`.
 
 ## Suites and case files
 
-| Suite | Z | OK | planted | switching | Time (one core) |
+| Suite | Z | OK | planted | switching | Time |
 |---|---|---|---|---|---|
-| light (`cases/*_light.jsonl`) | 10 | 103 | 12 | 9 | 1–3 min |
-| heavy (`cases/*_heavy.jsonl`) | 704 | 746 | 72 | 64 | about 1 h 40 min |
+| light (`cases/*_light.jsonl`) | 10 | 103 | 12 | 9 | about 2.5 min |
+| heavy (`cases/*_heavy.jsonl`) | 704 | 746 | 72 | 64 | about 40 min |
+
+Times measured with SageMath 10.10 on a 4-core machine; the search runs in parallel where it can.
 
 - `Z_light`: 10 pairs for n = 3 with Σ_{i,j} X_ij² ≤ 25.
 - `Z_all` holds everything `generate_test_cases.py` produced (1502 cases): all pairs for n = 2 with
@@ -58,11 +61,18 @@ The planted and switching searches use `max_prime_size = 100`, the others `inf`.
 
 ## Other checks
 
-- `run_consistency_tests.py` checks properties that need no stored answer: the outputs over K with entries in a
-  subfield F are exactly the outputs over F, and forcing the subscheme route of Step 2b does not change the output.
-  Its light suite takes under a minute.
-- `run_solver_tests.py` checks the linear solvers of `cospectral.py` directly, on systems just above the sizes at
-  which SageMath 10.10 switches matrix implementation (see its docstring). It runs at the end of the light suite.
+- `run_consistency_tests.py` checks a property that needs no stored answer: the outputs over K with entries in a
+  subfield F are exactly the outputs over F. Its light suite takes under a minute.
+- `run_unit_tests.py` checks the intermediate steps of the search, as described in the paper. For every case of the
+  light suite, each column of Q must show up where the theory says: among the prime ideals of Step 1, in the sets of
+  vectors of Step 2 up to the right level, and among the residue vectors, lifts and completable sets of Step 3. On
+  small examples, the results of Steps 2 and 3 must agree with a brute-force computation from the definitions
+  (`brute_force.py`). The steps are reached through `adapter.py`, the only test file that depends on the internals of
+  `cospectral/search.py`. It runs at the end of the light suite; with `heavy`, the witness checks use the heavy case files
+  (about as long as the heavy suite).
+- `run_solver_tests.py` checks the linear solvers of `cospectral/_arith.py` directly, on systems
+  just above the sizes at which SageMath 10.10 switches matrix implementation (see its docstring). It runs at the end
+  of the light suite.
 
 ## Running
 
@@ -73,6 +83,7 @@ PYTHONPATH=.. python run_cospectral_tests.py                 # light suite
 PYTHONPATH=.. python run_cospectral_tests.py heavy           # heavy suite (does not repeat the light cases)
 PYTHONPATH=.. python run_cospectral_tests.py heavy planted   # only the given families (Z, OK, planted, switching)
 PYTHONPATH=.. python run_cospectral_tests.py heavy planted --record   # (re)write the recorded numbers of outputs
+PYTHONPATH=.. python run_unit_tests.py [heavy] [witness] [step2] [step3]   # checks of the intermediate steps only
 PYTHONPATH=.. python run_solver_tests.py                     # solver checks only
 PYTHONPATH=.. python run_consistency_tests.py [heavy]        # consistency checks
 python generate_test_cases.py                                # regenerate cases/Z_all.jsonl (4 h)

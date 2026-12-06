@@ -11,7 +11,7 @@ the conditions of both. Each planted Q is stored as a case, and so is every prod
 valid (Q^T X Q integral). X is resampled until its characteristic polynomial is square-free, and a random
 permutation (signed for integer backgrounds) hides the switching sets.
 
-All levels are 2 or 3, so the runner's max_prime_size = 100 suffices. Nothing from cospectral.py is used.
+All levels are 2 or 3, so the runner's max_prime_size = 100 suffices. Nothing from the cospectral package is used.
 
 Usage: ``python generate_switching_test_cases.py [light|heavy]`` writes ``cases/switching_<suite>.jsonl`` and
 prints the structure of each case.

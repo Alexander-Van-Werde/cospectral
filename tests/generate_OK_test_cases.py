@@ -2,7 +2,7 @@
 
 For each configured totally real field K and each small integer matrix X, this exhaustively enumerates all symmetric Y over O_K with the characteristic polynomial of X, and then all orthogonal Q over K with Q^T X Q = Y.
 Every Q whose Y is not over Z becomes a test case (dim, X, Y, K, Q) for run_cospectral_tests.py.
-Nothing from cospectral.py is used, so the cases are an independent check.
+Nothing from the cospectral package is used, so the cases are an independent check.
 
 Enumeration of Y. For every real embedding sigma of K, sigma(Y) is a real symmetric matrix with the eigenvalues of X.
 Hence every diagonal entry y has lambda_min <= sigma(y) <= lambda_max, every off-diagonal entry has |sigma(y)| <= (lambda_max - lambda_min)/2, and sum_ij sigma(Y_ij)^2 = Tr(X^2).

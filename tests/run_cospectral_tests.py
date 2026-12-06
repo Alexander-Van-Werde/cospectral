@@ -5,7 +5,7 @@ Every output of the search is also validated, and the number of outputs is compa
 
 A case is marked "errored" (rather than failed) when the search itself exceeds ``timeout``; raise ``timeout`` to reduce how often this happens.
 
-Usage: ``python run_cospectral_tests.py [light|heavy] [Z] [OK] [planted] [switching] [--record]`` runs ``cases/<family>_<suite>.jsonl`` for the given families (default: all); with ``--record``, it (over)writes the recorded numbers of outputs instead of comparing with them. The light suite ends with the solver checks of ``run_solver_tests.py``. See README.md.
+Usage: ``python run_cospectral_tests.py [light|heavy] [Z] [OK] [planted] [switching] [--record]`` runs ``cases/<family>_<suite>.jsonl`` for the given families (default: all); with ``--record``, it (over)writes the recorded numbers of outputs instead of comparing with them. The light suite ends with the solver checks of ``run_solver_tests.py`` and the checks of the intermediate steps in ``run_unit_tests.py``. See README.md.
 """
 
 
@@ -24,6 +24,7 @@ from sage.all import QQ, alarm, cancel_alarm, identity_matrix
 from cysignals.alarm import AlarmInterrupt
 from case_files import load_cases
 from run_solver_tests import run_solver_tests
+from run_unit_tests import run_unit_tests
 
 # Validation
 def _column_key(column):
@@ -183,4 +184,5 @@ if __name__ == "__main__":
         run_cospectral_tests(f'cases/{kind}_{suite}.jsonl', max_prime_sizes[kind], timeout=timeout, verbose=verbose,
                              record='--record' in sys.argv)
     if suite == 'light':   # after the searches, so that the verdict is not scrolled away
+        run_unit_tests()
         run_solver_tests()

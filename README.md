@@ -8,7 +8,7 @@ The main function, `search_orthogonal_matrices` can search all orthogonal matric
 
 The algorithm was developed in the paper *"Finding all cospectral mates over a number field"* by Alexander Van Werde.
 
-It you refer to this module, then it is recommended to mention the version number to enable reproducibility of your results.
+If you refer to this module, then it is recommended to mention the version number to enable reproducibility of your results.
 
 ```bibtex
 @article{vanwerde_cospectral,
@@ -22,6 +22,8 @@ It you refer to this module, then it is recommended to mention the version numbe
 
 `cospectral` is built on top of [SageMath](https://www.sagemath.org/), free open-source
 software licensed under the GPL. SageMath must be installed separately.
+
+The module is the folder `cospectral/`: put it on the Python path (or start Python in the folder that contains it) and `import cospectral`. The algorithm is in `cospectral/search.py`.
 
 Tests to check if the module is working correctly can be found at [https://github.com/Alexander-Van-Werde/cospectral](https://github.com/Alexander-Van-Werde/cospectral).
 
